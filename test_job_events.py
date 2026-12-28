@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import check_pool as pool
+from history_report import read_events
 import job_events as events
 
 
@@ -53,9 +54,13 @@ class EventChecks(unittest.TestCase):
         fields = events.request_fields(self.unit, 8, 4, 480, "dedicated", spec)
         start = events.project(dict(event="started", scope=self.unit, **fields, limit_gib=5,
                                     granted_cpus=2))
-        self.assertEqual((start["job_id"], start["attempt_id"], start["family"]), ("j-3", "a-3", "focus"))
+        self.assertEqual(
+            (start["job_id"], start["attempt_id"], start["family"]), ("j-3", "a-3", "focus")
+        )
         self.assertEqual((start["cpu_preferred"], start["granted_cpus"]), (4, 2))
-        self.assertEqual((start["expected_gib"], start["requested_gib"], start["limit_gib"]), (3, 8, 5))
+        self.assertEqual(
+            (start["expected_gib"], start["requested_gib"], start["limit_gib"]), (3, 8, 5)
+        )
         legacy = events.request_fields(self.unit, 8, 4, 480, "workstation")
         self.assertIn(legacy["attempt_id"], self.unit)
         self.assertNotIn("family", legacy)
@@ -98,6 +103,29 @@ class EventChecks(unittest.TestCase):
                 self.assertFalse(record["child_started"])
                 self.assertNotIn("private", json.dumps(record))
                 self.assertGreaterEqual(record["wait_s"], 0)
+
+    def test_missing_end_and_mixed_schema_attempts(self):
+        raw = '{"version":1,"job_id":"j","attempt_id":"a","family":"focus","memory_gib":3}'
+        with patch.dict(os.environ, {"OS_CHECK_JOB": raw}, clear=True), patch.object(
+            pool, "ticket", return_value=nullcontext(self.root / "ticket")
+        ), patch.object(pool, "launch", return_value=None) as launch:
+            self.assertEqual(pool.main(["uv", "private"]), 75)
+        row = launch.call_args.args[3]
+        self.assertEqual((row["job_id"], row["attempt_id"], row["family"]), ("j", "a", "focus"))
+        self.assertEqual(row["floor_gib"], 3)
+        records = [
+            dict(scope=self.unit, utc="2026-01-01T00:00:00+00:00", event="started", wait_s=1.25),
+            events.project(dict(scope=self.unit, event="finished", cpu_us=20, wall_s=2)),
+            events.project(dict(row, event="started")),
+            events.project(dict(event="guard-result", scope=row["scope"], removed=True)),
+        ]
+        jobs, info = read_events([*map(json.dumps, records), '{"event":'])
+        self.assertEqual(info["malformed_or_unknown"], 1)
+        self.assertEqual(len(jobs), 2)
+        by_state = {job["status"]: job for job in jobs}
+        self.assertEqual(by_state["finished"]["wait_s"], 1.25)
+        self.assertEqual(by_state["finished"]["cpu_us"], 20)
+        self.assertEqual(by_state["incomplete"]["family"], "focus")
 
     def finish(self, code, saved=None):
         if saved is not None:

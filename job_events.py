@@ -5,10 +5,12 @@ import json
 import re
 
 
-LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,23}")
-IDENTIFIER = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+from job_spec import IDENTIFIER, LABEL
+
 SCOPE = re.compile(r"osrc_[lnh]_" + LABEL.pattern + r"_([0-9a-f]{32})\.scope")
-TOOLS = set("python npm node uv pytest mypy ruff tsc git tar cp bash sh cargo npx sleep true false other".split())
+TOOLS = set("""
+    python npm node uv pytest mypy ruff tsc git tar cp bash sh cargo npx sleep true false other
+""".split())
 BLOCKERS = set("""
     ready queue pool_commitment host_headroom light_reserve tasks slots pressure unknown
     sampling lock cpu
