@@ -26,7 +26,7 @@ import wait_trace
 from decisions import DECISION_VERSION, decision, metadata, request_fields
 from job_events import scope_stats
 from job_grants import ActiveScope, ScopeBudget, available_cpus, child_environment, cpu_grant
-from job_spec import MAX_BYTES, JobSpec, parse_job
+from job_spec import MAX_BYTES, MAX_REQUEST_GIB, JobSpec, parse_job
 from policy import GIB, Host, available_room, derive_policy, discover_host, memory_profile
 from team_shares import shares
 
@@ -131,6 +131,10 @@ def pool_path():
     if not base.startswith("/user.slice/"):
         raise RuntimeError("user cgroup unavailable")
     return Path("/sys/fs/cgroup" + base) / SLICE
+
+
+def current_host():
+    return discover_host(pool_path(), host_memory()[0])
 
 
 def policy_matches(group):
@@ -1269,7 +1273,7 @@ def plan(cmd):
     except ValueError:
         # Distinguish a syntactically valid oversized request from malformed JSON.
         wide = parse_job(os.getenv("OS_CHECK_JOB", '{"version":1}'),
-                         auto_class=classify(cmd, "auto"), max_job_gib=2**31 - 1, env=os.environ)
+                         auto_class=classify(cmd, "auto"), max_job_gib=MAX_REQUEST_GIB, env=os.environ)
         if wide.memory_gib <= MAX_JOB_GIB:
             raise
         fields = request_fields(wide, wide.kind, wide.memory_gib, wide.memory_min_gib)
@@ -1467,7 +1471,7 @@ def cli(args):
         return in_scope(args[1], int(args[2]), args[7:], int(args[3]), args[4], budget)
     else:
         return 64
-    set_policy(derive_policy(discover_host(pool_path(), host_memory()[0]), os.environ))
+    set_policy(derive_policy(current_host(), os.environ))
     if args == ["--status"]:
         return status()
     planning = args[:1] == ["--plan"]

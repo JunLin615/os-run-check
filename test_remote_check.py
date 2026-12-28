@@ -11,9 +11,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
+import check_pool as pool
 import remote_check as remote
 import remote_stream as wire
+from job_spec import parse_job
 from lease_store import LeaseStore
+from policy import GIB, Host, derive_policy
 from worker import WorkerResult
 
 
@@ -38,9 +41,86 @@ class RemoteChecks(unittest.TestCase):
                            timeout_s=60, queue_s=30, dependency="py311-a")
         self.request = example()
         self.out, self.err = BytesIO(), BytesIO()
+        self.host = Host(64, 64, 32, 128 * GIB)
+        destination = patch.object(pool, "current_host", return_value=self.host)
+        self.destination = destination.start()
+        self.addCleanup(destination.stop)
 
     def send(self):
         return remote.dispatch({}, self.request, self.db, self.out, self.err)
+
+    def prepare(self, job):
+        snap = self.request["snapshot"]
+        config = dict(job=job, revision=snap["revision"], dependency=snap["dependency"],
+                      inputs=["check.txt"])
+        with patch.object(remote.workspace, "build_snapshot", return_value=snap):
+            return remote.prepare("node-1", config, self.request["argv"])
+
+    def test_remote_memory_bound_and_defaults(self):
+        job = self.request["job"]
+        limit = 2**31 - 1
+        policy = dict(self.policy, profile="dedicated", memory_gib=limit + 1)
+        request = self.prepare(dict(job, memory_gib=limit))
+        self.assertEqual(remote.validate_offer(request, policy).memory_gib, limit)
+        with patch.object(remote.workspace, "build_snapshot") as stage:
+            with self.assertRaisesRegex(ValueError, "memory_gib"):
+                remote.prepare("node-1", {"job": dict(job, memory_gib=limit + 1)}, ["tool"])
+            stage.assert_not_called()
+        request["job"]["memory_gib"] = limit + 1
+        with self.assertRaisesRegex(ValueError, "memory_gib"):
+            remote.validate_offer(request, policy)
+        self.assertRaises(ValueError, parse_job, json.dumps(dict(job, memory_gib=32)))
+        del job["memory_gib"]
+        for kind, expected in (("light", (2, 2)), ("normal", (4, 8)), ("heavy", (4, 20))):
+            request = self.prepare({**job, "class": kind})
+            resolved = remote.validate_offer(request, policy)
+            self.assertEqual((resolved.memory_min_gib, resolved.memory_gib), expected)
+        self.destination.assert_not_called()
+
+    def test_dedicated_memory_reaches_final_admission_unchanged(self):
+        request = self.prepare(dict(self.request["job"], memory_gib=32))
+        policy = dict(self.policy, profile="dedicated", memory_gib=32)
+        self.addCleanup(pool.set_policy, pool.POLICY)
+
+        def wrapper(_, cwd, env, *_args):
+            self.assertEqual(env["OS_CHECK_PROFILE"], "dedicated")
+            pool.set_policy(derive_policy(self.host, env))
+            self.assertEqual(pool.MAX_JOB_GIB, 112)
+            with patch.dict(os.environ, env, clear=True):
+                job = pool.job_for(request["argv"])
+            self.assertEqual((job.memory_min_gib, job.memory_gib), (32, 32))
+            self.assertEqual(pool.budget(128 * GIB, [], job.memory_gib, job.memory_min_gib), 32)
+            self.assertEqual(pool.budget(47 * GIB, [], job.memory_gib, job.memory_min_gib), 0)
+            row = dict(job_id="j1", attempt_id="a1", state="finished", exit=0,
+                       child_started=True, scope="test")
+            Path(env["OS_CHECK_DECISION_FILE"]).write_text(json.dumps(row))
+            return 0
+
+        with patch.object(remote, "ledger", return_value=self.worker), patch.object(
+            remote, "supervise", side_effect=wrapper
+        ), patch.object(remote, "cleanup_confirmed", return_value=True):
+            reply = remote.execute(request, policy, None, None)
+        self.assertEqual(remote.verify(request, reply).state, "completed")
+
+    def test_enrollment_profile_and_parent_each_reject_large_request(self):
+        policy = dict(self.policy, profile="dedicated", memory_gib=32)
+        parent = Host(64, 64, 32, 128 * GIB, ancestor_memory_bytes=32 * GIB)
+        for name, host, enrollment, floor in (
+            ("enrollment", self.host, dict(policy, memory_gib=31), 32),
+            ("workstation", self.host, dict(policy, profile="workstation"), 32),
+            ("parent", parent, policy, 32),
+            ("flexible", parent, policy, 8),
+        ):
+            with (self.subTest(name=name), patch.object(remote.workspace, "stage") as stage,
+                  patch.object(remote, "ledger") as ledger):
+                request = self.prepare(dict(self.request["job"], memory_gib=32, memory_min_gib=floor))
+                self.destination.return_value = host
+                reply = remote.execute(request, enrollment, None, None)
+                result = remote.verify(request, reply)
+                self.assertEqual((result.state, result.exit_code, result.child_started),
+                                 ("failed", 64, False))
+                stage.assert_not_called()
+                ledger.assert_not_called()
 
     def test_forced_command_enrollment_and_support_required(self):
         account = SimpleNamespace(getpwuid=lambda uid: SimpleNamespace(pw_name="checks"))
