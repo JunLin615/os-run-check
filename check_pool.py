@@ -502,7 +502,9 @@ def select(
     request = None
     if decision is not None:
         request = next((w for w in waiting if w.path == path), None)
-        protection = protected_bytes(request, now, regular, fast, queued_fast, total) if request else 0
+        protection = (
+            protected_bytes(request, now, regular, fast, queued_fast, total) if request else 0
+        )
         decision.update(wait_trace.snapshot(
             request, caps, reservations, free, RESERVE, POOL, protection, tasks, 576
         ))
@@ -650,9 +652,11 @@ def admission(group, path, row):
         winner, size, reason = select(
             waiting, now, caps, *usage, active, previous_turns(), mode, path=path, decision=decision
         )
-        row["admission"] = decision
-        if decision["blocker"] != "ready":
-            row["last_blocked"] = decision
+        # A provisional winner has to pass the post-tuning recheck.
+        if decision["blocker"] != "ready" or attempt:
+            row["admission"] = decision
+            if decision["blocker"] != "ready":
+                row["last_blocked"] = decision
         row.update(
             memory_mode=mode,
             host_mem_psi=host,
@@ -1076,6 +1080,8 @@ def launch(path, unit, begin, row, light, cmd):
                 time.sleep(random.uniform(0.25, 0.55) if light else random.uniform(0.45, 0.9))
         else:
             trace.finish()
+            if trace.reason == "lock":
+                reason = "lock"
             log(**row, event="deferred", exit=75, reason=reason)
             print("run-check: deferred before launch:", reason, file=sys.stderr)
             return None
