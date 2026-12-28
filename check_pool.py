@@ -21,6 +21,7 @@ if __name__ == "__main__" and sys.flags.isolated:
     # -I excludes the script's directory. Only load helpers from this checkout.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from job_spec import MAX_BYTES, JobSpec, parse_job
 from policy import GIB, Host, available_room, derive_policy, discover_host, memory_profile
 
 ROOT = Path.home() / ".local" / "state" / "os-run-check"
@@ -45,6 +46,7 @@ HELP = """Usage: run-check [--] COMMAND [ARG ...]
 
 Run one foreground command in the per-user Linux validation pool.
 --status prints a read-only JSON snapshot. No service is started.
+OS_CHECK_JOB         v1 JSON resource request (see docs/jobs.md)
 OS_CHECK_CLASS       auto (default), light, normal or heavy
 OS_CHECK_MEMORY_GIB  exact memory ceiling in GiB, 1 through max_job_gib
 OS_CHECK_PROFILE     workstation (default) or dedicated
@@ -266,9 +268,10 @@ def budget(available, reservations, request, floor):
     return int(size) if size >= floor else 0
 
 
-def classify(cmd):
+def classify(cmd, choice=None):
     """Inspect simple argv only. Do not parse shell programs or log arguments."""
-    choice = os.getenv("OS_CHECK_CLASS", "auto")
+    if choice is None:
+        choice = os.getenv("OS_CHECK_CLASS", "auto")
     if choice not in ("auto", "light", "normal", "heavy"):
         raise ValueError("OS_CHECK_CLASS must be auto, light, normal or heavy")
     if choice != "auto":
@@ -323,6 +326,19 @@ def demand(cmd):
     return kind, 20 if kind == "heavy" else 8, min(4, MAX_JOB_GIB)
 
 
+def job_for(cmd):
+    raw = os.getenv("OS_CHECK_JOB")
+    if raw is None:
+        return None
+    return parse_job(raw, auto_class=classify(cmd, "auto"), max_job_gib=MAX_JOB_GIB, env=os.environ)
+
+
+def validate_grant(spec):
+    # A request must never appear to have been enforced by an older supervisor.
+    if spec.mode != "serial" or spec.timeout_s != 600:
+        raise ValueError("this supervisor requires serial mode and timeout_s=600")
+
+
 def unit_name(kind, team):
     return f"osrc_{kind[0]}_{team}_{uuid.uuid4().hex}.scope"
 
@@ -339,14 +355,21 @@ class Request(NamedTuple):
     joint: bool
     wanted: int
     floor: int
+    spec: JobSpec | None = None
 
     @property
     def team(self):
         return unit_team(self.path.name.split("-", 2)[-1])
 
 
+def ticket_text(joint, wanted, floor, spec):
+    if spec is None:
+        return f"{int(joint)} {wanted} {floor}\n"
+    return json.dumps(spec.to_dict(), separators=(",", ":")) + "\n"
+
+
 @contextmanager
-def ticket(light, unit, joint=False, wanted=8, floor=4):
+def ticket(light, unit, joint=False, wanted=8, floor=4, spec=None):
     # Publish the ticket only after it is locked and its payload is complete.
     q = ROOT / "queue"
     q.mkdir(mode=0o700, exist_ok=True)
@@ -354,7 +377,7 @@ def ticket(light, unit, joint=False, wanted=8, floor=4):
     tmp = q / ("." + unit)
     with tmp.open("x") as entry:
         fcntl.flock(entry, fcntl.LOCK_EX)
-        entry.write(f"{int(joint)} {wanted} {floor}\n")
+        entry.write(ticket_text(joint, wanted, floor, spec))
         entry.flush()
         tmp.rename(path)
         try:
@@ -367,19 +390,39 @@ def requests(path):
     waiting = []
     for p in path.parent.glob("[0-9]*-?-*.scope"):
         try:
-            stamp, lane, _ = p.name.split("-", 2)
+            stamp, lane, unit = p.name.split("-", 2)
             if lane not in ("L", "R") or not stamp.isdecimal():
                 continue
             with p.open("r", encoding="ascii") as f:
                 if p != path and locked(f):
                     p.unlink(missing_ok=True)
                     continue
-                raw = f.read(48).strip()
+                raw = f.read(MAX_BYTES + 1)
+            if len(raw) > MAX_BYTES:
+                continue
+            raw = raw.strip()
             if not raw:
                 # Ignore a live but incomplete ticket.
                 continue
+            if raw.startswith("{"):
+                spec = parse_job(raw, max_job_gib=MAX_JOB_GIB)
+                match = UNIT.fullmatch(unit)
+                if (
+                    not match
+                    or match["team"] != spec.team
+                    or match["lane"] != spec.kind[0]
+                    or (lane == "L") != (spec.kind == "light")
+                ):
+                    continue
+                waiting.append(
+                    Request(
+                        p, int(stamp), lane == "L", spec.priority == "joint",
+                        spec.memory_gib, spec.memory_min_gib, spec,
+                    )
+                )
+                continue
             joint, wanted, floor = map(int, raw.split())
-            if 1 <= floor <= wanted <= 20 and joint in (0, 1):
+            if 1 <= floor <= wanted <= max(20, MAX_JOB_GIB) and joint in (0, 1):
                 waiting.append(Request(p, int(stamp), lane == "L", bool(joint), wanted, floor))
         except (FileNotFoundError, ValueError):
             continue
@@ -1014,10 +1057,16 @@ def status():
 
 
 def main(cmd):
-    team, priority = labels()
     if MAX_JOB_GIB < 2:
         raise RuntimeError("host cannot accommodate 2 GiB after the system reserve")
-    kind, request, floor = demand(cmd)
+    spec = job_for(cmd)
+    if spec is None:
+        team, priority = labels()
+        kind, request, floor = demand(cmd)
+    else:
+        validate_grant(spec)
+        team, priority = spec.team, spec.priority
+        kind, request, floor = spec.kind, spec.memory_gib, spec.memory_min_gib
     light = kind == "light"
     unit = unit_name(kind, team)
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1033,25 +1082,29 @@ def main(cmd):
         team=team,
         priority=priority,
     )
-    with ticket(light, unit, priority == "joint", request, floor) as path:
-        result = launch(path, unit, begin, row, light, cmd)
+    with ticket(light, unit, priority == "joint", request, floor, spec) as path:
+        result = launch(path, unit, begin, row, light, cmd, spec)
     if result is None:
         return 75
     proc, group, start = result
     return watch(proc, group, unit, row, start)
 
 
-def launch(path, unit, begin, row, light, cmd):
+def launch(path, unit, begin, row, light, cmd, spec=None):
     with (ROOT / "admit.lock").open("a") as gate:
         reason = "queue"
         group = None
-        limit = LIGHT_WAIT if light else WAIT
-        while time.monotonic() - begin < limit:
+        limit = spec.queue_s if spec else (LIGHT_WAIT if light else WAIT)
+        try_now = spec is not None and limit == 0
+        while try_now or time.monotonic() - begin < limit:
             if locked(gate):
                 try:
                     if group is None or not group.is_dir():
                         group = configure()
                     size, cpu, reason = admission(group, path, row)
+                    if size and spec and not try_now and time.monotonic() - begin >= limit:
+                        reason = "deadline"
+                        break
                     if size:
                         start = time.monotonic()
                         row.update(
@@ -1077,15 +1130,19 @@ def launch(path, unit, begin, row, light, cmd):
                     fcntl.flock(gate, fcntl.LOCK_UN)
             # Busy waiters keep the original ticket while the pool drains.
             # A non-winning caller yields promptly to the selected owner.
+            if try_now:
+                break
             if reason in ("slots", "memory", "pressure", "tasks") and not light:
-                time.sleep(random.uniform(1.1, 2.1))
+                delay = random.uniform(1.1, 2.1)
             else:
-                time.sleep(random.uniform(0.25, 0.55) if light else random.uniform(0.45, 0.9))
-        else:
-            row.update(wait_s=round(time.monotonic() - begin, 3))
-            log(**row, event="deferred", exit=75, reason=reason)
-            print("run-check: deferred before launch:", reason, file=sys.stderr)
-            return None
+                delay = random.uniform(0.25, 0.55) if light else random.uniform(0.45, 0.9)
+            if spec:
+                delay = min(delay, max(0, begin + limit - time.monotonic()))
+            time.sleep(delay)
+        row.update(wait_s=round(time.monotonic() - begin, 3))
+        log(**row, event="deferred", exit=75, reason=reason)
+        print("run-check: deferred before launch:", reason, file=sys.stderr)
+        return None
 
 
 def cli(args):
@@ -1114,7 +1171,9 @@ def cli(args):
     if not args or args[0].startswith("-"):
         print(HELP, file=sys.stderr)
         return 64
-    return main(args)
+    from worker import foreground
+
+    return foreground(args, main, backend=os.environ.get("OS_CHECK_BACKEND", "local"))
 
 
 if __name__ == "__main__":
