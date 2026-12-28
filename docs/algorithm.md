@@ -9,8 +9,8 @@ The [Python implementation](../check_pool.py) combines a file-backed waiting que
 
 1. **Classify the command.** The [wrapper](../run-check) bounds common worker settings. `classify` recognizes direct commands, simple `uv run` prefixes, `python -m`, focused tests, browser checks and build tools. Unknown commands default to normal. `demand` returns a target and a minimum.
 2. **Publish a ticket.** The caller locks a file, writes priority and memory demand, then renames it into the queue. The name carries a monotonic timestamp, lane and unique unit name. A caller dropping its file lock leaves a stale ticket that another caller can discard.
-3. **Take the admission lock.** One caller inspects outstanding tickets, live scopes, pressure and resource reservations. It computes the limits and identifies one feasible ticket. If another caller owns the winner, the current caller yields and retries with its original ticket.
-4. **Recheck the winner.** The winning caller samples CPU idleness for about 220 ms, adjusts the quota, rereads the queue and repeats admission. It holds the lock through scope creation until the memory limit is visible or the launcher has exited.
+3. **Prepare CPU counters, then take the admission lock.** A cold caller measures idle time outside the lock. Under the lock one caller publishes a fresh measurement, inspects outstanding tickets, live scopes, pressure and resource reservations and identifies one feasible ticket. If another caller owns the winner, the current caller yields and retries with its original ticket.
+4. **Recheck the winner.** The winning caller adjusts the quota, rereads the queue and repeats admission under the same lock. It holds the lock through scope creation until the memory limit is visible or the launcher has exited. Only after seeing the requested limit can it write a one-use launch permit. The inner supervisor checks the caller identity and consumes that permit before executing the command. A missing permit, dead caller or failed scope setup prevents launch.
 5. **Supervise the command.** Other callers can now admit more work. A running command keeps its own memory cap even if conditions change. The shared CPU quota can move during execution.
 
 ## Which job goes first?
@@ -42,7 +42,19 @@ The regular lane ordinarily protects one 2 GiB light reservation and can protect
 
 ## CPU and simultaneous jobs
 
-`tune` estimates idle logical CPUs using two `/proc/stat` samples. It reads 10-second pressure stall information (PSI) averages. CPU uses the `some` line. Memory and I/O use `full`. Values are percentages of elapsed time, independent of CPU utilization.
+`prepare_cpu_sample` reads two `/proc/stat` counters about 220 ms apart outside the admission lock, including during periodic retuning. Cold callers may sample concurrently. Under the lock, writers atomically publish the newest complete delta to `cpu-sample`. Readers accept intervals of 180–1000 ms ending at most one second ago on the monotonic clock. A short remaining queue budget skips the sampling sleep. If the sample is absent, stale, malformed or the counters have reset, `tune` assumes zero idle CPUs. This conservative fallback can delay wide jobs.
+
+`tune` reads current 10-second pressure stall information (PSI) averages on each decision. CPU uses the `some` line. Memory and I/O use `full`. Values are percentages of elapsed time, independent of CPU utilization.
+
+Run `python3 -B test_sampler.py` to replay an abundant-capacity burst. All submissions arrive at zero. The synthetic clock charges one millisecond per scope handoff and no cost for other work except sampling. Start latency ends at the call to spawn. These measurements isolate serialization. They exclude real systemd startup, polling jitter, file I/O and resource contention.
+
+| Jobs | 5.1 cumulative lock ms | Cached cumulative lock ms | 5.1 last start ms | Cached last start ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 221 | 1 | 220 | 220 |
+| 16 | 3536 | 16 | 3535 | 235 |
+| 128 | 28288 | 128 | 28287 | 347 |
+
+The first start remains at 220 ms. The 5.1 columns follow from charging a 220 ms sample under the lock for each winner.
 
 | First matching CPU condition | Shared quota |
 | --- | --- |

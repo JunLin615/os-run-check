@@ -75,6 +75,8 @@ class ElapsedChecks(unittest.TestCase):
         self.lock = mocks.enter_context(patch.object(pool, "locked", return_value=False))
         self.log = mocks.enter_context(patch.object(pool, "log"))
         self.spawn = mocks.enter_context(patch.object(pool, "spawn"))
+        self.prepare = mocks.enter_context(patch.object(pool, "prepare_cpu_sample", return_value=None))
+        mocks.enter_context(patch.object(pool, "confirm_scope"))
         mocks.enter_context(patch.object(pool, "configure", return_value=self.root))
 
     def advance(self, seconds):
@@ -92,9 +94,11 @@ class ElapsedChecks(unittest.TestCase):
     def test_lock_queue_protection_then_ready(self):
         self.lock.side_effect = [False, True, True, True]
 
-        def tune(group):
-            self.advance(0.22)
-            return 600, 0
+        def cold_sample(deadline):
+            if self.prepare.call_count == 1:
+                self.advance(0.22)
+
+        self.prepare.side_effect = cold_sample
 
         def spawn(*args, **kwargs):
             self.advance(0.04)
@@ -109,7 +113,7 @@ class ElapsedChecks(unittest.TestCase):
             patch.object(pool, "cpu_quota", return_value=600),
             patch.object(pool, "pool_signals", return_value=(0, 0, [])),
             patch.object(pool, "pressure", return_value=0),
-            patch.object(pool, "tune", tune),
+            patch.object(pool, "tune", return_value=(600, 0)),
             patch.object(pool, "note_turn"),
         ):
             self.launch()
@@ -141,7 +145,7 @@ class ElapsedChecks(unittest.TestCase):
             self.advance(0.08)
             raise KeyboardInterrupt
 
-        self.lock.side_effect = interrupted
+        self.prepare.side_effect = interrupted
         self.assertRaises(KeyboardInterrupt, self.launch)
         self.assertEqual(self.row["attempts_by_reason"], {"sampling": 1})
         self.assertEqual(self.row["wait_by_reason_s"]["sampling"], 0.08)
