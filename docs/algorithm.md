@@ -96,4 +96,4 @@ A healthy sample or an interval outside 1–5 seconds resets the timer. A stoppe
 | `sampled_peak_cores` | Largest observed CPU-time delta divided by elapsed time. Brief jobs can have no sample. |
 | `available_bytes`, `pool_bytes` | Host available memory and current slice usage at admission. These are snapshots and cannot establish a whole-host peak. |
 
-The log belongs to the caller. Rotate it between runs if needed. Never commit real event logs or copy the private state directory into a repository.
+The [versioned event guide](events.md) defines opaque identities, cancellation and failure records, partial counters and local rotation. Never commit real event logs or copy the private state directory into a repository.
