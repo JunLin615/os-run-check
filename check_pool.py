@@ -1,0 +1,1063 @@
+"""Foreground jobs in a shared systemd user slice on Linux cgroup v2."""
+
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import random
+import re
+import subprocess as sp
+import sys
+import time
+import uuid
+from typing import NamedTuple
+from datetime import datetime, timezone
+
+ROOT = Path.home() / ".local" / "state" / "os-run-check"
+SLICE = "osruncheck.slice"
+GIB = 1 << 30
+POOL = 24 * GIB
+RESERVE = 16 * GIB
+MAX_JOB_GIB = 20
+WAIT = 480
+LIGHT_WAIT = 240
+FAST_PREFIX = "osrc_l_"
+FAST_RESERVE = 2 * GIB
+AGING = 45
+CTL = ["/usr/bin/systemctl", "--user"]
+TEAM = re.compile(r"[a-z0-9][a-z0-9_-]{0,23}")
+UNIT = re.compile(r"osrc_(?P<lane>[lnh])_(?P<team>" + TEAM.pattern + r")_[0-9a-f]{32}\.scope")
+HELP = """Usage: run-check [--] COMMAND [ARG ...]
+       run-check --status
+       run-check --help
+
+Run one foreground command in the per-user Linux validation pool.
+--status prints a read-only JSON snapshot. No service is started.
+OS_CHECK_CLASS       auto (default), light, normal or heavy
+OS_CHECK_MEMORY_GIB  exact memory ceiling in GiB, 1 through 20
+OS_CHECK_TEAM        short non-secret group name (default: default)
+OS_CHECK_PRIORITY    standard (default) or joint
+A scheduler deferral prints a diagnostic and returns 75 without running COMMAND.
+"""
+
+
+def memory_profile(total):
+    """Keep the 16 GiB reserve on large hosts, scale it down on small ones."""
+    reserve_gib = min(16, max(1, (total + 4 * GIB - 1) // (4 * GIB)))
+    reserve = reserve_gib * GIB
+    return reserve, min(20, max(0, (total - reserve) // GIB))
+
+
+def host_memory():
+    wanted = {"MemTotal:", "MemAvailable:"}
+    values = {
+        k: int(v) * 1024
+        for k, v, *_ in (line.split() for line in Path("/proc/meminfo").read_text().splitlines())
+        if k in wanted
+    }
+    return values["MemTotal:"], values["MemAvailable:"]
+
+
+def labels():
+    team = os.environ.get("OS_CHECK_TEAM", "default")
+    priority = os.environ.get("OS_CHECK_PRIORITY", "standard")
+    if not TEAM.fullmatch(team):
+        raise ValueError("OS_CHECK_TEAM must match " + TEAM.pattern)
+    if priority not in ("standard", "joint"):
+        raise ValueError("OS_CHECK_PRIORITY must be standard or joint")
+    return team, priority
+
+
+def tool_label(cmd):
+    name = Path(cmd[0]).name
+    if name.startswith("python"):
+        name = "python"
+    if name not in {
+        "python",
+        "npm",
+        "node",
+        "uv",
+        "pytest",
+        "mypy",
+        "ruff",
+        "tsc",
+        "git",
+        "tar",
+        "cp",
+        "bash",
+        "sh",
+        "cargo",
+        "npx",
+        "sleep",
+        "true",
+        "false",
+    }:
+        name = "other"
+    return name
+
+
+def log(**row):
+    # Never persist argv, env, prompt text, user paths or command output.
+    row["utc"] = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    with (ROOT / "peaks.jsonl").open("a", encoding="utf-8") as out:
+        fcntl.flock(out, fcntl.LOCK_EX)
+        out.write(json.dumps(row, separators=(",", ":")) + "\n")
+        out.flush()
+
+
+def locked(file):
+    try:
+        fcntl.flock(file, fcntl.LOCK_NB | fcntl.LOCK_EX)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def readnum(path):
+    return int(path.read_text().strip())
+
+
+def cpu_quota(path):
+    quota, period = (path / "cpu.max").read_text().split()
+    return round(100 * int(quota) / int(period)) if quota != "max" else None
+
+
+def pool_path():
+    base = sp.check_output(
+        CTL + ["show", "-p", "ControlGroup", "--value"], text=True, timeout=5
+    ).strip()
+    if not base.startswith("/user.slice/"):
+        raise RuntimeError("user cgroup unavailable")
+    return Path("/sys/fs/cgroup" + base) / SLICE
+
+
+def configure():
+    group = pool_path()
+    if not group.exists():
+        sp.run(
+            CTL
+            + [
+                "set-property",
+                "--runtime",
+                SLICE,
+                "CPUQuota=150%",
+                "CPUWeight=10",
+                "MemoryMax=24G",
+                "MemorySwapMax=0",
+                "TasksMax=576",
+            ],
+            check=True,
+            timeout=8,
+        )
+        sp.run(CTL + ["start", SLICE], check=True, timeout=8)
+    if (
+        readnum(group / "memory.max") != POOL
+        or readnum(group / "memory.swap.max") != 0
+        or readnum(group / "cpu.weight") != 10
+        or readnum(group / "pids.max") != 576
+    ):
+        raise RuntimeError("unexpected pool controls, refusing unbounded execution")
+    return group
+
+
+def pressure(resource, kind):
+    lines = Path("/proc/pressure", resource).read_text().splitlines()
+    return float(next(l for l in lines if l.startswith(kind + " ")).split()[1].split("=")[1])
+
+
+def ticks():
+    cpu = list(map(int, Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
+    return sum(cpu), cpu[3]
+
+
+def cpu_target(idle, psi, pool_psi=0):
+    # Throttled runnable workers also count toward system CPU pressure.
+    # Do not ratchet the quota down when most cores are demonstrably idle
+    # and the check slice itself is spending similar time stalled.
+    if idle >= 8 and psi >= 10 and pool_psi >= psi * 0.6:
+        return 600
+    if idle < 2.5 or psi >= 25:
+        return 150
+    if idle < 6 or psi >= 10:
+        return 300
+    return 600
+
+
+def tune(group):
+    a, b = ticks()
+    time.sleep(0.22)
+    c, d = ticks()
+    idle = (d - b) * (os.cpu_count() or 1) / max(c - a, 1)
+    psi = pressure("cpu", "some")
+    pool_psi = float((group / "cpu.pressure").read_text().splitlines()[0].split()[1].split("=")[1])
+    target = cpu_target(idle, psi, pool_psi)
+    if cpu_quota(group) != target:
+        sp.run(
+            CTL + ["set-property", "--runtime", SLICE, "CPUQuota=%d%%" % target],
+            timeout=6,
+            check=True,
+        )
+        if cpu_quota(group) != target:
+            raise RuntimeError("could not enforce pool CPU limit")
+    return target, psi
+
+
+def refresh_quota(group, cpu, psi):
+    # Called with admit.lock held. Sample even when no one can enter, so
+    # a low quota left by an earlier job cannot pin the queue indefinitely.
+    if cpu < 600 and psi >= 10:
+        stamp = ROOT / "quota-sample"
+        if not stamp.exists() or time.time() - stamp.stat().st_mtime >= 8:
+            stamp.touch()
+            return tune(group)
+    return cpu, psi
+
+
+def budget(available, reservations, request, floor):
+    # Allow for existing jobs growing to their hard limits. MemAvailable
+    # includes reclaimable cache, so give credit only for anon + shmem.
+    committed = sum(limit for limit, _ in reservations)
+    growth = sum(max(0, limit - used) for limit, used in reservations)
+    size = min(POOL - committed, available - RESERVE - growth, request * GIB) // GIB
+    return int(size) if size >= floor else 0
+
+
+def classify(cmd):
+    """Inspect simple argv only. Do not parse shell programs or log arguments."""
+    choice = os.getenv("OS_CHECK_CLASS", "auto")
+    if choice not in ("auto", "light", "normal", "heavy"):
+        raise ValueError("OS_CHECK_CLASS must be auto, light, normal or heavy")
+    if choice != "auto":
+        return choice
+    args = list(cmd)
+    if Path(args[0]).name == "uv" and args[1:2] == ["run"]:
+        args = args[2:]
+        while args and args[0] in ("--no-sync", "--frozen", "--locked", "--offline", "--"):
+            args.pop(0)
+    if args and Path(args[0]).name.startswith("python") and args[1:2] == ["-m"]:
+        args = args[2:]
+    if not args:
+        return "normal"
+    tool = Path(args[0]).name
+    if tool in {"ruff", "mypy", "py_compile", "true", "false"}:
+        return "light"
+    if tool in {"pytest", "unittest", "node"}:
+        files = [v for v in args[1:] if not v.startswith("-")]
+        if len(files) == 1:
+            target = files[0].lower()
+            if any(
+                k in target for k in ("browser", "integration", "e2e", "benchmark", "playwright")
+            ):
+                return "heavy"
+            if (
+                "/unit/" in "/" + target
+                or target.startswith("tests.unit.")
+                or (tool == "pytest" and "::" in target)
+                or (tool == "unittest" and ".test_" in target and ".Test" in files[0])
+            ):
+                return "light"
+    if tool in {"playwright", "chromium"} or (
+        tool in {"npx", "npm"}
+        and any(a in ("playwright", "test:e2e", "test:browser") for a in args[1:])
+    ):
+        return "heavy"
+    return "normal"
+
+
+def demand(cmd):
+    kind = classify(cmd)
+    hint = os.getenv("OS_CHECK_MEMORY_GIB", os.getenv("OS_W2_MEMORY_GIB"))
+    if hint is not None:
+        if not hint.isdecimal() or not 1 <= int(hint) <= MAX_JOB_GIB:
+            raise ValueError(f"OS_CHECK_MEMORY_GIB must be 1..{MAX_JOB_GIB} on this host")
+        size = int(hint)
+        if kind == "light" and size > 4:
+            kind = "normal"
+        return kind, size, size
+    if kind == "light":
+        return kind, 2, 2
+    return kind, 20 if kind == "heavy" else 8, min(4, MAX_JOB_GIB)
+
+
+def unit_name(kind, team):
+    return f"osrc_{kind[0]}_{team}_{uuid.uuid4().hex}.scope"
+
+
+def unit_team(name):
+    match = UNIT.fullmatch(name)
+    return match["team"] if match else "default"
+
+
+class Request(NamedTuple):
+    path: Path
+    stamp: int
+    light: bool
+    joint: bool
+    wanted: int
+    floor: int
+
+    @property
+    def team(self):
+        return unit_team(self.path.name.split("-", 2)[-1])
+
+
+@contextmanager
+def ticket(light, unit, joint=False, wanted=8, floor=4):
+    # Publish the ticket only after it is locked and its payload is complete.
+    q = ROOT / "queue"
+    q.mkdir(mode=0o700, exist_ok=True)
+    path = q / ("%020d-%s-%s" % (time.monotonic_ns(), "L" if light else "R", unit))
+    tmp = q / ("." + unit)
+    with tmp.open("x") as entry:
+        fcntl.flock(entry, fcntl.LOCK_EX)
+        entry.write(f"{int(joint)} {wanted} {floor}\n")
+        entry.flush()
+        tmp.rename(path)
+        try:
+            yield path
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def requests(path):
+    waiting = []
+    for p in path.parent.glob("[0-9]*-?-*.scope"):
+        try:
+            stamp, lane, _ = p.name.split("-", 2)
+            if lane not in ("L", "R") or not stamp.isdecimal():
+                continue
+            with p.open("r", encoding="ascii") as f:
+                if p != path and locked(f):
+                    p.unlink(missing_ok=True)
+                    continue
+                raw = f.read(48).strip()
+            if not raw:
+                # Ignore a live but incomplete ticket.
+                continue
+            joint, wanted, floor = map(int, raw.split())
+            if 1 <= floor <= wanted <= 20 and joint in (0, 1):
+                waiting.append(Request(p, int(stamp), lane == "L", bool(joint), wanted, floor))
+        except (FileNotFoundError, ValueError):
+            continue
+    return waiting
+
+
+def rank(item, now):
+    # All work reaches the same FIFO tier after 45s. Otherwise a joint
+    # request gets 28 seconds' head start and a small check gets 10.
+    aged = now - item.stamp >= AGING * 10**9
+    credit = 0 if aged else 28 * item.joint + 10 * item.light
+    return (not aged, item.stamp - credit * 10**9, item.stamp, item.path)
+
+
+def ordered(waiting, now, running, turns):
+    # With multiple teams, compare active share and last admission within each tier.
+    # Aging, joint work and an empty light lane have explicit priority.
+    def key(w):
+        aged = now - w.stamp >= AGING * 10**9
+        light_first = w.light and not any(fast for _, fast in running)
+        tier = 0 if aged else 1 if w.joint else 2
+        active = sum(t == w.team and fast == w.light for t, fast in running)
+        return (tier, not light_first, active, turns.get(w.team, 0), rank(w, now))
+
+    if len({w.team for w in waiting}) <= 1:
+        return sorted(waiting, key=lambda w: rank(w, now))
+    return sorted(waiting, key=key)
+
+
+def previous_turns():
+    try:
+        return json.loads((ROOT / "turns.json").read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def note_turn(team):
+    turns = previous_turns()
+    turns[team] = time.monotonic_ns()
+    tmp = ROOT / "turns.next"
+    tmp.write_text(json.dumps(turns))
+    tmp.replace(ROOT / "turns.json")
+
+
+def capacity(cpu, psi, mem_psi):
+    # Regular ceiling, light ceiling, total. Shrinking affects admissions only.
+    if psi >= 55 or mem_psi >= 2:
+        return 0, 0, 0
+    if cpu < 300 or psi >= 25 or mem_psi >= 1:
+        return 1, 2, 2
+    if cpu < 600 or psi >= 10 or mem_psi >= 0.4:
+        return 3, 3, 4
+    return 4, 6, 7
+
+
+def memory_mode(cpu, psi, host, pool, io, usage, current):
+    """Use correlated pressure only as a hint, never subtract PSI percentages."""
+    regular, fast, held, available, tasks = usage
+    growth = sum(max(0, limit - used) for limit, used in held)
+    room = available - RESERVE - growth
+    if psi >= 55 or room < 2 * GIB or current >= POOL - 2 * GIB:
+        return (0, 0, 0), "guard"
+    if host < 1:
+        return capacity(cpu, psi, host), "normal"
+    # High host PSI unrelated to this slice, concurrent IO stalls or little
+    # physical slack: fall back to the regular pressure limits.
+    if (
+        pool < 0.7 * host
+        or room < 6 * GIB
+        or current > 20 * GIB
+        or io >= 5
+        or cpu < 300
+        or psi >= 25
+    ):
+        return capacity(cpu, psi, host), "host"
+    # Two long CPU jobs can stall in allocation even with a nearly idle
+    # disk, ample physical memory and a fully available CPU budget. Admit
+    # one small regular check alongside them, still reserving a light slot.
+    if (
+        2 <= host < 25
+        and cpu == 600
+        and psi < 5
+        and io < 2
+        and current <= 14 * GIB
+        and room >= 10 * GIB
+        and available >= 32 * GIB
+    ):
+        return (3, 1, max(regular, 3) + 1), "backfill"
+    # Under very high correlated stalls only backfill a small CPU-capped check.
+    if host >= 10:
+        return (0, 1, regular + 1), "light-only"
+    if host >= 2:
+        return (2, 1, max(regular, 2) + 1), "limited"
+    return (2, 2, 3), "limited"
+
+
+def elastic(caps, mode, cpu, psi, host, pool, io, usage, current, waiting):
+    regular, fast, held, available, tasks = usage
+    room = available - RESERVE - sum(max(0, limit - used) for limit, used in held)
+    if (
+        mode != "normal"
+        or caps != (4, 6, 7)
+        or cpu != 600
+        or host >= 0.2
+        or pool >= 0.5
+        or io >= 2
+        or current > 16 * GIB
+        or room < 6 * GIB
+        or tasks + 160 > 576
+        or psi >= 8
+    ):
+        return caps, mode
+    # Increase only the regular ceiling. Leave one combined slot for light work.
+    # The selection pass still checks exact reservations and task/host limits.
+    if not any(normal_ticket(w) for w in waiting):
+        return caps, mode
+    n = 6 if psi < 4 and current <= 12 * GIB and room >= 8 * GIB else 5
+    return (n, 6, 7), "elastic"
+
+
+def normal_ticket(w):
+    return not w.light and w.path.name.split("-", 2)[-1].startswith("osrc_n_")
+
+
+def select(
+    waiting,
+    now,
+    caps,
+    regular,
+    fast,
+    reservations,
+    free,
+    tasks,
+    running=(),
+    turns=None,
+    mode="normal",
+):
+    """Pick one feasible request. The caller holds admit.lock."""
+    reg_cap, fast_cap, total = caps
+    if not total:
+        return None, 0, "pressure"
+    if regular + fast >= total:
+        return None, 0, "slots"
+    queued_fast = any(w.light for w in waiting)
+    reason = "slots"
+    drain = False
+    candidates = ordered(waiting, now, running, turns or {})
+    if mode in ("limited", "backfill") and not fast:
+        # The first small check uses dedicated space. A regular ticket
+        # must not hold this slot while its supervisor is busy elsewhere.
+        candidates.sort(key=lambda w: not (w.light and w.wanted <= 2))
+    for w in candidates:
+        if mode == "elastic" and regular >= 4 and not w.light and not normal_ticket(w):
+            # Reserve the extra slots for normal jobs. Do not starve an aged heavy job.
+            if now - w.stamp >= AGING * 10**9:
+                drain = True
+            continue
+        if mode == "light-only" and (not w.light or w.wanted > 2):
+            reason = "pressure"
+            continue
+        if mode == "backfill" and (w.floor > 5 or w.wanted > 8):
+            reason = "pressure"
+            continue
+        if mode == "limited" and w.floor > 4:
+            reason = "pressure"
+            continue
+        if drain and (not w.light or w.wanted > 2):
+            continue
+        if fast >= fast_cap if w.light else regular >= reg_cap:
+            continue
+        aged = now - w.stamp >= AGING * 10**9
+        # Allow for more workers in existing scopes and for an entire new job.
+        if tasks + (96 if w.light else 160) > 576:
+            reason = "tasks"
+            if aged:
+                break
+            continue
+        held = reservations
+        desired = w.wanted
+        if not w.light:
+            # Leave room for short work even during a burst of regular submissions.
+            # Under contention use 5 GiB for flexible normal jobs when possible.
+            keep = max(0, (2 if queued_fast and total >= 4 else 1) - fast)
+            # Do not let three aged 8 GiB requests consume all 24 GiB.
+            # With no active jobs allow one aged job even on a tight host.
+            # On a small host the first job might need the entire usable budget.
+            if keep and (regular or (not aged and MAX_JOB_GIB >= 6)):
+                held = [*reservations, ((1 if aged else keep) * FAST_RESERVE, 0)]
+            if w.wanted == 8 and w.floor == 4 and total > 4 and len(waiting) > 1:
+                desired = 5
+                if (
+                    mode == "elastic"
+                    and normal_ticket(w)
+                    and regular + sum(normal_ticket(v) for v in waiting) >= 5
+                ):
+                    desired = 4
+            if w.wanted == 20 and w.floor == 4 and len(waiting) > 1:
+                desired = 10
+        if mode == "backfill":
+            desired = min(desired, 5)
+        if mode == "limited":
+            desired = min(desired, 4)
+        size = budget(free, held, desired, w.floor)
+        if size:
+            return w, size, "ready"
+        reason = "memory"
+        if aged:
+            if w.light or fast or not regular:
+                break
+            # An aged regular request drains regular capacity. A small
+            # check may still occupy the explicitly reserved 2 GiB.
+            drain = True
+    return None, 0, reason
+
+
+def snapshot(group):
+    reservations = []
+    tasks = fast = 0
+    for g in group.glob("*.scope"):
+        light = g.name.startswith(FAST_PREFIX)
+        fast += light
+        mem = dict(line.split() for line in (g / "memory.stat").read_text().splitlines())
+        used = int(mem["anon"]) + int(mem["shmem"])
+        reservations.append((readnum(g / "memory.max"), used))
+        current = readnum(g / "pids.current")
+        peak = readnum(g / "pids.peak") if (g / "pids.peak").exists() else current
+        tasks += max(current, peak, 32 if light else 64)
+    _, free = host_memory()
+    return (
+        len(reservations) - fast,
+        fast,
+        reservations,
+        free,
+        max(tasks, readnum(group / "pids.current")),
+    )
+
+
+def pool_signals(group):
+    lines = (group / "memory.pressure").read_text().splitlines()
+    psi = float(next(l for l in lines if l.startswith("full ")).split()[1].split("=")[1])
+    active = [(unit_team(p.name), p.name.startswith(FAST_PREFIX)) for p in group.glob("*.scope")]
+    return psi, readnum(group / "memory.current"), active
+
+
+def admission(group, path, row):
+    waiting = requests(path)
+    cpu = cpu_quota(group)
+    if cpu is None:
+        raise RuntimeError("missing shared CPU quota")
+    psi = pressure("cpu", "some")
+    cpu, psi = refresh_quota(group, cpu, psi)
+    for attempt in range(2):
+        host = pressure("memory", "full")
+        io = pressure("io", "full")
+        try:
+            usage = snapshot(group)
+            local, current, active = pool_signals(group)
+            caps, mode = memory_mode(cpu, psi, host, local, io, usage, current)
+            caps, mode = elastic(caps, mode, cpu, psi, host, local, io, usage, current, waiting)
+        except (FileNotFoundError, ProcessLookupError, KeyError):
+            return 0, cpu, "settling"
+        now = time.monotonic_ns()
+        winner, size, reason = select(waiting, now, caps, *usage, active, previous_turns(), mode)
+        row.update(
+            memory_mode=mode,
+            host_mem_psi=host,
+            pool_mem_psi=local,
+            io_psi=io,
+            host_cpu_psi=psi,
+            pool_bytes=current,
+            available_bytes=usage[3],
+            waiting_light=sum(w.light for w in waiting),
+            waiting_teams=len({w.team for w in waiting}),
+            oldest_s=round(max(((now - w.stamp) / 1e9 for w in waiting), default=0), 1),
+        )
+        row.update(
+            regular_cap=caps[0],
+            light_cap=caps[1],
+            total_cap=caps[2],
+            active_regular=usage[0],
+            active_light=usage[1],
+            queue_size=len(waiting),
+        )
+        if winner is None:
+            return 0, cpu, reason
+        if winner.path != path:
+            return 0, cpu, "queue"
+        if attempt:
+            return size, cpu, reason
+        # Pay for an idle sample only on the winning caller. Recheck after
+        # tuning because limits, live scopes and the queue can change.
+        cpu, psi = tune(group)
+        waiting = requests(path)
+
+
+def scope_stats(scope):
+    stats = dict(row.split() for row in (scope / "cpu.stat").read_text().splitlines())
+    events = dict(row.split() for row in (scope / "memory.events").read_text().splitlines())
+    return dict(
+        peak_bytes=readnum(scope / "memory.peak"),
+        cpu_us=int(stats["usage_usec"]),
+        peak_tasks=readnum(scope / "pids.peak") if (scope / "pids.peak").exists() else None,
+        user_us=int(stats["user_usec"]),
+        system_us=int(stats["system_usec"]),
+        high_events=int(events["high"]),
+        oom_kills=int(events["oom_kill"]),
+    )
+
+
+def birth(pid):
+    # Match start ticks as well as PID. A zombie cannot supervise a command.
+    try:
+        parts = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+        return parts[19] if parts[0] not in ("Z", "X") else None
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def arm_guard(g, owner, born):
+    # The short-lived guard starts before the command. It must
+    # survive a killed caller, process group or memory-throttled test scope.
+    if birth(owner) != born:
+        raise RuntimeError("check cancelled before launch")
+    args = [
+        "/usr/bin/systemd-run",
+        "--user",
+        "--quiet",
+        "--collect",
+        "--unit=osrc-guard-" + g.stem + ".service",
+        "-p",
+        "Type=exec",
+        "-p",
+        "RuntimeMaxSec=650s",
+        "-p",
+        "MemoryMax=64M",
+        "-p",
+        "TasksMax=8",
+        "-p",
+        "CPUQuota=10%",
+        "--",
+        "/usr/bin/python3",
+        "-I",
+        str(Path(__file__).resolve()),
+        "--guard",
+        g.name,
+        str(g.stat().st_ino),
+        str(owner),
+        born,
+        str(os.getpid()),
+        birth(os.getpid()),
+    ]
+    sp.run(args, check=True, timeout=8, stdin=sp.DEVNULL)
+
+
+def full_us(g):
+    line = next(
+        s for s in (g / "memory.pressure").read_text().splitlines() if s.startswith("full ")
+    )
+    return int(line.split("total=")[1])
+
+
+def sample(g):
+    events = dict(s.split() for s in (g / "memory.events.local").read_text().splitlines())
+    return (
+        time.monotonic(),
+        full_us(g),
+        full_us(g.parent),
+        int(events["high"]),
+        readnum(g / "memory.current"),
+        readnum(g / "memory.high"),
+    )
+
+
+def stalled(prev, cur):
+    elapsed = cur[0] - prev[0]
+    if not 1 <= elapsed <= 5:
+        return False
+    # Require contemporaneous per-scope reclaim, severe local stalls AND pool
+    # impact. Large working sets, host PSI and old cumulative highs alone do not count.
+    return (
+        cur[1] - prev[1] >= 600000 * elapsed
+        and cur[2] - prev[2] >= 100000 * elapsed
+        and cur[3] > prev[3]
+        and cur[4] * 100 >= cur[5] * 97
+    )
+
+
+def watch_reason(prev, cur, seconds):
+    seconds = seconds + cur[0] - prev[0] if stalled(prev, cur) else 0
+    return seconds, "memory-thrash" if seconds >= 30 else None
+
+
+def guard(unit, inode, owner, born, inner, inner_born):
+    if not UNIT.fullmatch(unit):
+        raise ValueError("unexpected scope name")
+    # Resolve only this user manager's pool and the exact cgroup created at launch.
+    g = pool_path() / unit
+
+    def present():
+        return (
+            g.stat().st_ino == int(inode)
+            and "populated 1" in (g / "cgroup.events").read_text().splitlines()
+        )
+
+    try:
+        if not present():
+            return
+        prev = sample(g)
+        seconds = 0
+        while present():
+            if birth(owner) != born or birth(inner) != inner_born:
+                # Allow an ordinary exit and descendants finishing their cleanup.
+                reason = "orphan" if birth(owner) != born else "leftover"
+                time.sleep(2)
+                break
+            time.sleep(2)
+            if not present():
+                return
+            cur = sample(g)
+            seconds, reason = watch_reason(prev, cur, seconds)
+            prev = cur
+            if reason:
+                break
+        if not present():
+            return
+        data = dict(
+            scope=unit,
+            version=5,
+            revision=3,
+            release="5.1",
+            team=unit_team(unit),
+            reason=reason,
+            stalled_s=round(seconds, 1),
+            **scope_stats(g),
+        )
+        if not present():
+            return
+        if reason == "memory-thrash":
+            (ROOT / (unit + ".trip")).touch()
+        # Scope has KillMode=control-group and TimeoutStopSec=5. No PID signals.
+        try:
+            log(event="guard-stop", **data)
+        finally:
+            rc = sp.run(CTL + ["stop", unit], timeout=12).returncode
+        try:
+            gone = not present()
+        except (FileNotFoundError, ProcessLookupError):
+            gone = True
+        log(event="guard-result", removed=gone, stop_exit=rc, **data)
+        if gone and birth(owner) != born:
+            for suffix in (".stats", ".trip"):
+                (ROOT / (unit + suffix)).unlink(missing_ok=True)
+    except (FileNotFoundError, ProcessLookupError):
+        return  # The foreground command and its last descendant have exited.
+
+
+def in_scope(unit, size, cmd, owner, born):
+    # Read kernel high-water marks before the last process leaves the scope.
+    g = Path("/sys/fs/cgroup" + Path("/proc/self/cgroup").read_text().strip().split("::", 1)[1])
+    if (
+        not UNIT.fullmatch(unit)
+        or g.name != unit
+        or g.parent.name != SLICE
+        or readnum(g / "memory.max") != size * GIB
+        or readnum(g / "memory.high") != size * GIB * 3 // 4
+        or readnum(g / "memory.swap.max") != 0
+    ):
+        raise RuntimeError("invalid test scope")
+    arm_guard(g, owner, born)
+    try:
+        rc = sp.call(["/usr/bin/timeout", "--kill-after=10s", "--", "600s", *cmd])
+    finally:
+        (ROOT / (unit + ".stats")).write_text(json.dumps(scope_stats(g)), encoding="ascii")
+    return rc if rc >= 0 else 128 - rc
+
+
+def spawn(cmd, unit, size):
+    args = [
+        "/usr/bin/systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "-p",
+        "RuntimeMaxSec=630s",
+        "-p",
+        "TimeoutStopSec=5s",
+        "--slice=" + SLICE,
+        "--unit=" + unit,
+    ]
+    light = unit.startswith(FAST_PREFIX)
+    if light:
+        args.extend(["-p", "CPUQuota=100%"])
+    for value in (
+        "CPUWeight=20" if light else "CPUWeight=10",
+        "MemorySwapMax=0",
+        "TasksMax=96" if light else "TasksMax=160",
+        "MemoryHigh=" + str(size * GIB * 3 // 4),
+        "MemoryMax=" + str(size * GIB),
+    ):
+        args.extend(["-p", value])
+    return sp.Popen(
+        [
+            *args,
+            "--",
+            "/usr/bin/nice",
+            "-n",
+            "12",
+            "/usr/bin/python3",
+            "-I",
+            str(Path(__file__).resolve()),
+            "--inside",
+            unit,
+            str(size),
+            str(os.getpid()),
+            birth(os.getpid()),
+            *cmd,
+        ]
+    )
+
+
+def watch(proc, group, unit, row, start):
+    g = group / unit
+    stats = ROOT / (unit + ".stats")
+    last = start
+    last_cpu = 0
+    next_tune = start + 10
+    peak_cores = None
+    limits = {row["initial_cpu_percent"]}
+    current = {}
+    while proc.poll() is None:
+        try:
+            proc.wait(timeout=0.5)
+        except sp.TimeoutExpired:
+            pass
+        try:
+            current = scope_stats(g)
+            now = time.monotonic()
+            if now - last >= 0.2:
+                rate = (current["cpu_us"] - last_cpu) / 1e6 / (now - last)
+                peak_cores = max(peak_cores or 0, round(rate, 3))
+                last_cpu, last = current["cpu_us"], now
+        except (OSError, ValueError, KeyError):
+            pass
+        if time.monotonic() >= next_tune and proc.poll() is None:
+            with (ROOT / "admit.lock").open("a") as mutex:
+                if locked(mutex):
+                    try:
+                        limits.add(tune(group)[0])
+                    except (OSError, RuntimeError, sp.SubprocessError, ValueError):
+                        row["tuning_error"] = True
+            next_tune = time.monotonic() + 10
+    rc = proc.returncode
+    rc = rc if rc >= 0 else 128 - rc
+    complete = False
+    if stats.exists():
+        try:
+            current = json.loads(stats.read_text(encoding="ascii"))
+            complete = True
+        except (OSError, ValueError):
+            pass
+        stats.unlink(missing_ok=True)
+    trip = ROOT / (unit + ".trip")
+    if trip.exists():
+        trip.unlink(missing_ok=True)
+        row["reason"] = "memory-thrash"
+        rc = rc or 70
+        print(
+            "run-check: sustained memory stalls, check stopped. Split the workload or request more memory.",
+            file=sys.stderr,
+        )
+    log(
+        **row,
+        **current,
+        event="finished",
+        final_counters=complete,
+        exit=rc,
+        wall_s=round(time.monotonic() - start, 3),
+        sampled_peak_cores=peak_cores,
+        cpu_limits_percent=sorted(limits),
+    )
+    return rc
+
+
+def status():
+    """Report current limits and admissions without modifying the queue or slice."""
+    group = pool_path()
+    total, available = host_memory()
+    data = dict(
+        slice=SLICE,
+        active=group.is_dir(),
+        memory_total_bytes=total,
+        available_bytes=available,
+        reserve_bytes=RESERVE,
+        max_job_gib=MAX_JOB_GIB,
+        pool_limit_bytes=POOL,
+        cpu_psi=pressure("cpu", "some"),
+        memory_psi=pressure("memory", "full"),
+        io_psi=pressure("io", "full"),
+        ticket_files=sum(1 for _ in (ROOT / "queue").glob("[0-9]*-?-*.scope")),
+    )
+    if group.is_dir():
+        _, used, active = pool_signals(group)
+        data.update(
+            cpu_quota_percent=cpu_quota(group),
+            pool_bytes=used,
+            regular_scopes=sum(not light for _, light in active),
+            light_scopes=sum(light for _, light in active),
+        )
+    print(json.dumps(data, indent=2))
+
+
+def main(cmd):
+    team, priority = labels()
+    if MAX_JOB_GIB < 2:
+        raise RuntimeError("host cannot accommodate 2 GiB after the system reserve")
+    kind, request, floor = demand(cmd)
+    light = kind == "light"
+    unit = unit_name(kind, team)
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    begin = time.monotonic()
+    row = dict(
+        scope=unit,
+        tool=tool_label(cmd),
+        pid=os.getpid(),
+        workload=kind,
+        version=5,
+        revision=3,
+        release="5.1",
+        team=team,
+        priority=priority,
+    )
+    with ticket(light, unit, priority == "joint", request, floor) as path:
+        result = launch(path, unit, begin, row, light, cmd)
+    if result is None:
+        return 75
+    proc, group, start = result
+    return watch(proc, group, unit, row, start)
+
+
+def launch(path, unit, begin, row, light, cmd):
+    with (ROOT / "admit.lock").open("a") as gate:
+        reason = "queue"
+        group = None
+        limit = LIGHT_WAIT if light else WAIT
+        while time.monotonic() - begin < limit:
+            if locked(gate):
+                try:
+                    if group is None or not group.is_dir():
+                        group = configure()
+                    size, cpu, reason = admission(group, path, row)
+                    if size:
+                        start = time.monotonic()
+                        row.update(
+                            initial_cpu_percent=cpu, limit_gib=size, wait_s=round(start - begin, 3)
+                        )
+                        proc = spawn(cmd, unit, size)
+                        # Keep the admission lock until the kernel has a visible
+                        # reservation, even with several simultaneous callers.
+                        while proc.poll() is None:
+                            try:
+                                if readnum(group / unit / "memory.max") == size * GIB:
+                                    break
+                            except (FileNotFoundError, ValueError, ProcessLookupError):
+                                pass
+                            time.sleep(0.02)
+                        try:
+                            note_turn(unit_team(unit))
+                        except OSError:
+                            row["turn_update_error"] = True
+                        log(**row, event="started")
+                        return proc, group, start
+                finally:
+                    fcntl.flock(gate, fcntl.LOCK_UN)
+            # Busy waiters keep the original ticket while the pool drains.
+            # A non-winning caller yields promptly to the selected owner.
+            if reason in ("slots", "memory", "pressure", "tasks") and not light:
+                time.sleep(random.uniform(1.1, 2.1))
+            else:
+                time.sleep(random.uniform(0.25, 0.55) if light else random.uniform(0.45, 0.9))
+        else:
+            row.update(wait_s=round(time.monotonic() - begin, 3))
+            log(**row, event="deferred", exit=75, reason=reason)
+            print("run-check: deferred before launch:", reason, file=sys.stderr)
+            return None
+
+
+def cli(args):
+    global RESERVE, MAX_JOB_GIB
+    os.umask(0o077)
+    if args[:1] == ["--command"]:
+        args = args[1:]
+        if not args:
+            print(HELP, file=sys.stderr)
+            return 64
+        if args[0] in ("-h", "--help"):
+            print(HELP, end="")
+            return 0
+    elif len(args) == 7 and args[0] == "--guard":
+        return guard(*args[1:])
+    elif len(args) >= 6 and args[0] == "--inside":
+        return in_scope(args[1], int(args[2]), args[5:], int(args[3]), args[4])
+    else:
+        return 64
+    RESERVE, MAX_JOB_GIB = memory_profile(host_memory()[0])
+    if args == ["--status"]:
+        return status()
+    if args[0] == "--":
+        args = args[1:]
+    if not args or args[0].startswith("-"):
+        print(HELP, file=sys.stderr)
+        return 64
+    return main(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(cli(sys.argv[1:]))
+    except ValueError as exc:
+        print("run-check:", exc, file=sys.stderr)
+        sys.exit(64)
+    except (OSError, RuntimeError, KeyError, StopIteration, sp.SubprocessError) as exc:
+        print("run-check: scheduler error:", exc, file=sys.stderr)
+        sys.exit(70)
