@@ -21,6 +21,7 @@ if __name__ == "__main__" and sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import job_events
+import wait_trace
 from job_events import scope_stats
 from job_spec import MAX_BYTES, JobSpec, parse_job
 
@@ -492,6 +493,17 @@ def normal_ticket(w):
     return not w.light and w.path.name.split("-", 2)[-1].startswith("osrc_n_")
 
 
+def protected_bytes(w, now, regular, fast, queued_fast, total):
+    """Protect the light lane, relaxing protection for an aged or very small first job."""
+    if w.light:
+        return 0
+    keep = max(0, (2 if queued_fast and total >= 4 else 1) - fast)
+    aged = now - w.stamp >= AGING * 10**9
+    if keep and (regular or (not aged and MAX_JOB_GIB >= 6)):
+        return (1 if aged else keep) * FAST_RESERVE
+    return 0
+
+
 def select(
     waiting,
     now,
@@ -504,14 +516,35 @@ def select(
     running=(),
     turns=None,
     mode="normal",
+    path=None,
+    decision=None,
 ):
     """Pick one feasible request. The caller holds admit.lock."""
     reg_cap, fast_cap, total = caps
+    queued_fast = any(w.light for w in waiting)
+    request = None
+    if decision is not None:
+        request = next((w for w in waiting if w.path == path), None)
+        protection = (
+            protected_bytes(request, now, regular, fast, queued_fast, total) if request else 0
+        )
+        decision.update(wait_trace.snapshot(
+            request, caps, reservations, free, RESERVE, POOL, protection, tasks, 576
+        ))
+        if request and not total:
+            low = mode == "guard" and decision["host_room_bytes"] < 2 * GIB
+            decision["blocker"] = "host_headroom" if low else "pressure"
+        elif request and regular + fast >= total:
+            decision["blocker"] = "slots"
+
+    def observe(w, reason):
+        if w is request:
+            decision["blocker"] = reason
+
     if not total:
         return None, 0, "pressure"
     if regular + fast >= total:
         return None, 0, "slots"
-    queued_fast = any(w.light for w in waiting)
     reason = "slots"
     drain = False
     candidates = ordered(waiting, now, running, turns or {})
@@ -522,40 +555,41 @@ def select(
     for w in candidates:
         if mode == "elastic" and regular >= 4 and not w.light and not normal_ticket(w):
             # Reserve the extra slots for normal jobs. Do not starve an aged heavy job.
+            observe(w, "slots")
             if now - w.stamp >= AGING * 10**9:
                 drain = True
             continue
         if mode == "light-only" and (not w.light or w.wanted > 2):
             reason = "pressure"
+            observe(w, reason)
             continue
         if mode == "backfill" and (w.floor > 5 or w.wanted > 8):
             reason = "pressure"
+            observe(w, reason)
             continue
         if mode == "limited" and w.floor > 4:
             reason = "pressure"
+            observe(w, reason)
             continue
         if drain and (not w.light or w.wanted > 2):
             continue
         if fast >= fast_cap if w.light else regular >= reg_cap:
+            observe(w, "slots")
             continue
         aged = now - w.stamp >= AGING * 10**9
         # Allow for more workers in existing scopes and for an entire new job.
         if tasks + (96 if w.light else 160) > 576:
             reason = "tasks"
+            observe(w, reason)
             if aged:
                 break
             continue
         held = reservations
         desired = w.wanted
         if not w.light:
-            # Leave room for short work even during a burst of regular submissions.
-            # Under contention use 5 GiB for flexible normal jobs when possible.
-            keep = max(0, (2 if queued_fast and total >= 4 else 1) - fast)
-            # Do not let three aged 8 GiB requests consume all 24 GiB.
-            # With no active jobs allow one aged job even on a tight host.
-            # On a small host the first job might need the entire usable budget.
-            if keep and (regular or (not aged and MAX_JOB_GIB >= 6)):
-                held = [*reservations, ((1 if aged else keep) * FAST_RESERVE, 0)]
+            protected = protected_bytes(w, now, regular, fast, queued_fast, total)
+            if protected:
+                held = [*reservations, (protected, 0)]
             if w.wanted == 8 and w.floor == 4 and total > 4 and len(waiting) > 1:
                 desired = 5
                 if (
@@ -572,7 +606,13 @@ def select(
             desired = min(desired, 4)
         size = budget(free, held, desired, w.floor)
         if size:
+            if request is not None:
+                decision["other_winner"] = w is not request
+                if w is request:
+                    decision.update(blocker="ready", grant_gib=size)
             return w, size, "ready"
+        if w is request:
+            observe(w, wait_trace.memory_blocker(decision, w.floor * GIB))
         reason = "memory"
         if aged:
             if w.light or fast or not regular:
@@ -628,9 +668,18 @@ def admission(group, path, row):
             caps, mode = memory_mode(cpu, psi, host, local, io, usage, current)
             caps, mode = elastic(caps, mode, cpu, psi, host, local, io, usage, current, waiting)
         except (FileNotFoundError, ProcessLookupError, KeyError):
+            row["admission"] = {"blocker": "unknown"}
             return 0, cpu, "settling"
         now = time.monotonic_ns()
-        winner, size, reason = select(waiting, now, caps, *usage, active, previous_turns(), mode)
+        decision = {}
+        winner, size, reason = select(
+            waiting, now, caps, *usage, active, previous_turns(), mode, path=path, decision=decision
+        )
+        # A provisional winner has to pass the post-tuning recheck.
+        if decision["blocker"] != "ready" or attempt:
+            row["admission"] = decision
+            if decision["blocker"] != "ready":
+                row["last_blocked"] = decision
         row.update(
             memory_mode=mode,
             host_mem_psi=host,
@@ -1035,25 +1084,26 @@ def main(cmd):
 
 
 def launch(path, unit, begin, row, light, cmd, spec=None):
-    with (ROOT / "admit.lock").open("a") as gate:
+    with wait_trace.WaitTrace(begin, row) as trace, (ROOT / "admit.lock").open("a") as gate:
         reason = "queue"
         group = None
         limit = spec.queue_s if spec else (LIGHT_WAIT if light else WAIT)
         try_now = spec is not None and limit == 0
         while try_now or time.monotonic() - begin < limit:
+            trace.start_attempt()
             if locked(gate):
                 try:
                     if group is None or not group.is_dir():
                         group = configure()
                     size, cpu, reason = admission(group, path, row)
+                    trace.observe(row.get("admission", {}).get("blocker", reason))
                     if size and spec and not try_now and time.monotonic() - begin >= limit:
                         reason = "deadline"
                         break
                     if size:
                         start = time.monotonic()
-                        row.update(
-                            initial_cpu_percent=cpu, limit_gib=size, wait_s=round(start - begin, 3)
-                        )
+                        trace.finish(start)
+                        row.update(initial_cpu_percent=cpu, limit_gib=size)
                         proc = spawn(cmd, unit, size)
                         # Keep the admission lock until the kernel has a visible
                         # reservation, even with several simultaneous callers.
@@ -1064,6 +1114,7 @@ def launch(path, unit, begin, row, light, cmd, spec=None):
                             except (FileNotFoundError, ValueError, ProcessLookupError):
                                 pass
                             time.sleep(0.02)
+                        trace.launched()
                         try:
                             note_turn(unit_team(unit))
                         except OSError:
@@ -1072,6 +1123,8 @@ def launch(path, unit, begin, row, light, cmd, spec=None):
                         return proc, group, start
                 finally:
                     fcntl.flock(gate, fcntl.LOCK_UN)
+            else:
+                trace.observe("lock")
             # Busy waiters keep the original ticket while the pool drains.
             # A non-winning caller yields promptly to the selected owner.
             if try_now:
@@ -1083,7 +1136,9 @@ def launch(path, unit, begin, row, light, cmd, spec=None):
             if spec:
                 delay = min(delay, max(0, begin + limit - time.monotonic()))
             time.sleep(delay)
-        row.update(wait_s=round(time.monotonic() - begin, 3))
+        trace.finish()
+        if trace.reason == "lock":
+            reason = "lock"
         log(**row, event="deferred", exit=75, reason=reason)
         print("run-check: deferred before launch:", reason, file=sys.stderr)
         return None

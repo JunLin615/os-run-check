@@ -6,14 +6,11 @@ import re
 
 
 from job_spec import IDENTIFIER, LABEL
+from wait_trace import REASONS as BLOCKERS
 
 SCOPE = re.compile(r"osrc_[lnh]_" + LABEL.pattern + r"_([0-9a-f]{32})\.scope")
 TOOLS = set("""
     python npm node uv pytest mypy ruff tsc git tar cp bash sh cargo npx sleep true false other
-""".split())
-BLOCKERS = set("""
-    ready queue pool_commitment host_headroom light_reserve tasks slots pressure unknown
-    sampling lock cpu
 """.split())
 ENUMS = {
     "event": {"started", "finished", "cancelled", "failed", "deferred", "guard-stop", "guard-result"},
@@ -23,7 +20,8 @@ ENUMS = {
     "profile": {"workstation", "dedicated"},
     "priority": {"joint", "standard"},
     "memory_mode": {"guard", "normal", "host", "backfill", "limited", "light-only", "elastic"},
-    "reason": BLOCKERS | {"memory", "settling", "memory-thrash", "orphan", "leftover", "launch-failed"},
+    "reason": BLOCKERS | {"memory", "deadline", "settling", "memory-thrash",
+                          "orphan", "leftover", "launch-failed"},
     "termination": {"completed", "unknown", "infrastructure", "cancelled", "deferred",
                     "memory-thrash", "orphan", "leftover", "oom", "timeout-or-status"},
 }
