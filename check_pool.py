@@ -24,13 +24,16 @@ import job_events
 import wait_trace
 from job_events import scope_stats
 from job_spec import MAX_BYTES, JobSpec, parse_job
+from policy import GIB, Host, available_room, derive_policy, discover_host, memory_profile
 
 ROOT = Path.home() / ".local" / "state" / "os-run-check"
 SLICE = "osruncheck.slice"
-GIB = 1 << 30
-POOL = 24 * GIB
-RESERVE = 16 * GIB
-MAX_JOB_GIB = 20
+# Offline callers start with the reference desktop. Real commands discover
+# the host before evaluating a request, without probing Linux at import time.
+POLICY = derive_policy(Host(16, 16, 8, 64 * GIB), {})
+POOL = POLICY.pool_bytes
+RESERVE = POLICY.reserve_bytes
+MAX_JOB_GIB = POLICY.max_job_gib
 WAIT = 480
 LIGHT_WAIT = 240
 FAST_PREFIX = "osrc_l_"
@@ -47,18 +50,18 @@ Run one foreground command in the per-user Linux validation pool.
 --status prints a read-only JSON snapshot. No service is started.
 OS_CHECK_JOB         v1 JSON resource request (see docs/jobs.md)
 OS_CHECK_CLASS       auto (default), light, normal or heavy
-OS_CHECK_MEMORY_GIB  exact memory ceiling in GiB, 1 through 20
+OS_CHECK_MEMORY_GIB  exact memory ceiling in GiB, 1 through max_job_gib
+OS_CHECK_PROFILE     workstation (default) or dedicated
 OS_CHECK_TEAM        short non-secret group name (default: default)
 OS_CHECK_PRIORITY    standard (default) or joint
 A scheduler deferral prints a diagnostic and returns 75 without running COMMAND.
 """
 
 
-def memory_profile(total):
-    """Keep the 16 GiB reserve on large hosts, scale it down on small ones."""
-    reserve_gib = min(16, max(1, (total + 4 * GIB - 1) // (4 * GIB)))
-    reserve = reserve_gib * GIB
-    return reserve, min(20, max(0, (total - reserve) // GIB))
+def set_policy(policy):
+    global POLICY, POOL, RESERVE, MAX_JOB_GIB
+    POLICY = policy
+    POOL, RESERVE, MAX_JOB_GIB = policy.pool_bytes, policy.reserve_bytes, policy.max_job_gib
 
 
 def host_memory():
@@ -123,20 +126,37 @@ def pool_path():
     return Path("/sys/fs/cgroup" + base) / SLICE
 
 
+def policy_matches(group):
+    marker = ROOT / "policy.json"
+    try:
+        return marker.read_text() == policy_marker(group)
+    except FileNotFoundError:
+        # Permit migration of an unmarked 5.1 pool only with its old limits.
+        return (POLICY.profile == "workstation" and not POLICY.headroom_bytes
+                and POOL == 24 * GIB and POLICY.tasks == 576 and POLICY.cpu_percent == 600)
+
+
+def policy_marker(group):
+    return json.dumps(dict(inode=group.stat().st_ino, policy=POLICY.identity()), sort_keys=True)
+
+
 def configure():
     group = pool_path()
-    if not group.exists():
+    creating = not group.exists()
+    if not creating and not policy_matches(group):
+        raise RuntimeError("conflicting pool policy; drain and stop the idle slice before switching")
+    if creating:
         sp.run(
             CTL
             + [
                 "set-property",
                 "--runtime",
                 SLICE,
-                "CPUQuota=150%",
+                f"CPUQuota={POLICY.cpu_tiers[0]}%",
                 "CPUWeight=10",
-                "MemoryMax=24G",
+                f"MemoryMax={POOL}",
                 "MemorySwapMax=0",
-                "TasksMax=576",
+                f"TasksMax={POLICY.tasks}",
             ],
             check=True,
             timeout=8,
@@ -146,9 +166,15 @@ def configure():
         readnum(group / "memory.max") != POOL
         or readnum(group / "memory.swap.max") != 0
         or readnum(group / "cpu.weight") != 10
-        or readnum(group / "pids.max") != 576
+        or readnum(group / "pids.max") != POLICY.tasks
+        or cpu_quota(group) not in POLICY.cpu_tiers
     ):
         raise RuntimeError("unexpected pool controls, refusing unbounded execution")
+    # configure runs under admit.lock. Publish after verifying every control.
+    if creating or not (ROOT / "policy.json").exists():
+        tmp = ROOT / "policy.next"
+        tmp.write_text(policy_marker(group))
+        tmp.replace(ROOT / "policy.json")
     return group
 
 
@@ -166,24 +192,32 @@ def cpu_target(idle, psi, pool_psi=0):
     # Throttled runnable workers also count toward system CPU pressure.
     # Do not ratchet the quota down when most cores are demonstrably idle
     # and the check slice itself is spending similar time stalled.
-    if idle >= 8 and psi >= 10 and pool_psi >= psi * 0.6:
-        return 600
-    if idle < 2.5 or psi >= 25:
-        return 150
-    if idle < 6 or psi >= 10:
-        return 300
-    return 600
+    low, mid, high = POLICY.cpu_tiers
+    scale = high / 600
+    feedback = min(8 * scale, 0.8 * POLICY.host.allowed_cpus)
+    if idle >= feedback and psi >= POLICY.cpu_psi[0] and pool_psi >= psi * 0.6:
+        return high
+    # A dedicated host can budget all CPUs. Requiring 100% idle to enter
+    # its highest tier would keep the worker permanently throttled.
+    scale = min(scale, POLICY.host.allowed_cpus / 12)
+    if idle < 2.5 * scale or psi >= POLICY.cpu_psi[1]:
+        return low
+    if idle < 6 * scale or psi >= POLICY.cpu_psi[0]:
+        return mid
+    return high
 
 
 def tune(group):
     a, b = ticks()
     time.sleep(0.22)
     c, d = ticks()
-    idle = (d - b) * (os.cpu_count() or 1) / max(c - a, 1)
+    idle = (d - b) * POLICY.host.allowed_cpus / max(c - a, 1)
     psi = pressure("cpu", "some")
     pool_psi = float((group / "cpu.pressure").read_text().splitlines()[0].split()[1].split("=")[1])
     target = cpu_target(idle, psi, pool_psi)
     if cpu_quota(group) != target:
+        if not policy_matches(group):
+            raise RuntimeError("pool policy changed during execution")
         sp.run(
             CTL + ["set-property", "--runtime", SLICE, "CPUQuota=%d%%" % target],
             timeout=6,
@@ -197,7 +231,7 @@ def tune(group):
 def refresh_quota(group, cpu, psi):
     # Called with admit.lock held. Sample even when no one can enter, so
     # a low quota left by an earlier job cannot pin the queue indefinitely.
-    if cpu < 600 and psi >= 10:
+    if cpu < POLICY.cpu_percent and psi >= POLICY.cpu_psi[0]:
         stamp = ROOT / "quota-sample"
         if not stamp.exists() or time.time() - stamp.stat().st_mtime >= 8:
             stamp.touch()
@@ -210,7 +244,8 @@ def budget(available, reservations, request, floor):
     # includes reclaimable cache, so give credit only for anon + shmem.
     committed = sum(limit for limit, _ in reservations)
     growth = sum(max(0, limit - used) for limit, used in reservations)
-    size = min(POOL - committed, available - RESERVE - growth, request * GIB) // GIB
+    target = min(request, MAX_JOB_GIB) * GIB
+    size = min(POOL - committed, available - RESERVE - growth, target) // GIB
     return int(size) if size >= floor else 0
 
 
@@ -415,13 +450,19 @@ def note_turn(team):
 
 def capacity(cpu, psi, mem_psi):
     # Regular ceiling, light ceiling, total. Shrinking affects admissions only.
-    if psi >= 55 or mem_psi >= 2:
+    mild, busy, stop = POLICY.cpu_psi
+    mem_mild, mem_busy, mem_stop = POLICY.memory_psi
+    if psi >= stop or mem_psi >= mem_stop:
         return 0, 0, 0
-    if cpu < 300 or psi >= 25 or mem_psi >= 1:
-        return 1, 2, 2
-    if cpu < 600 or psi >= 10 or mem_psi >= 0.4:
-        return 3, 3, 4
-    return 4, 6, 7
+    if cpu < POLICY.cpu_tiers[1] or psi >= busy or mem_psi >= mem_busy:
+        if POLICY.profile == "workstation":
+            return 1, 2, 2
+        return tuple(max(1, n // 4) for n in POLICY.caps)
+    if cpu < POLICY.cpu_percent or psi >= mild or mem_psi >= mem_mild:
+        if POLICY.profile == "workstation":
+            return tuple(min(a, b) for a, b in zip((3, 3, 4), POLICY.caps))
+        return tuple(max(1, n // 2) for n in POLICY.caps)
+    return POLICY.caps
 
 
 def memory_mode(cpu, psi, host, pool, io, usage, current):
@@ -429,19 +470,22 @@ def memory_mode(cpu, psi, host, pool, io, usage, current):
     regular, fast, held, available, tasks = usage
     growth = sum(max(0, limit - used) for limit, used in held)
     room = available - RESERVE - growth
-    if psi >= 55 or room < 2 * GIB or current >= POOL - 2 * GIB:
+    if psi >= POLICY.cpu_psi[2] or room < 2 * GIB or current * 12 >= POOL * 11:
         return (0, 0, 0), "guard"
-    if host < 1:
+    if host < POLICY.memory_psi[1]:
         return capacity(cpu, psi, host), "normal"
+    # Correlated-stall exceptions are calibrated for the workstation only.
+    if POLICY.profile == "dedicated" or POLICY.cpu_percent < 600:
+        return capacity(cpu, psi, host), "host"
     # High host PSI unrelated to this slice, concurrent IO stalls or little
     # physical slack: fall back to the regular pressure limits.
     if (
         pool < 0.7 * host
         or room < 6 * GIB
-        or current > 20 * GIB
+        or current * 6 > POOL * 5
         or io >= 5
-        or cpu < 300
-        or psi >= 25
+        or cpu < POLICY.cpu_tiers[1]
+        or psi >= POLICY.cpu_psi[1]
     ):
         return capacity(cpu, psi, host), "host"
     # Two long CPU jobs can stall in allocation even with a nearly idle
@@ -449,10 +493,10 @@ def memory_mode(cpu, psi, host, pool, io, usage, current):
     # one small regular check alongside them, still reserving a light slot.
     if (
         2 <= host < 25
-        and cpu == 600
+        and cpu == POLICY.cpu_percent
         and psi < 5
         and io < 2
-        and current <= 14 * GIB
+        and current * 12 <= POOL * 7
         and room >= 10 * GIB
         and available >= 32 * GIB
     ):
@@ -470,14 +514,15 @@ def elastic(caps, mode, cpu, psi, host, pool, io, usage, current, waiting):
     room = available - RESERVE - sum(max(0, limit - used) for limit, used in held)
     if (
         mode != "normal"
-        or caps != (4, 6, 7)
-        or cpu != 600
+        or POLICY.profile != "workstation" or POLICY.cpu_percent < 600
+        or caps != POLICY.caps
+        or cpu != POLICY.cpu_percent
         or host >= 0.2
         or pool >= 0.5
         or io >= 2
-        or current > 16 * GIB
+        or current * 3 > POOL * 2
         or room < 6 * GIB
-        or tasks + 160 > 576
+        or tasks + POLICY.regular_tasks > POLICY.tasks
         or psi >= 8
     ):
         return caps, mode
@@ -485,8 +530,8 @@ def elastic(caps, mode, cpu, psi, host, pool, io, usage, current, waiting):
     # The selection pass still checks exact reservations and task/host limits.
     if not any(normal_ticket(w) for w in waiting):
         return caps, mode
-    n = 6 if psi < 4 and current <= 12 * GIB and room >= 8 * GIB else 5
-    return (n, 6, 7), "elastic"
+    n = 6 if psi < 4 and current * 2 <= POOL and room >= 8 * GIB else 5
+    return (n, caps[1], caps[2]), "elastic"
 
 
 def normal_ticket(w):
@@ -529,7 +574,7 @@ def select(
             protected_bytes(request, now, regular, fast, queued_fast, total) if request else 0
         )
         decision.update(wait_trace.snapshot(
-            request, caps, reservations, free, RESERVE, POOL, protection, tasks, 576
+            request, caps, reservations, free, RESERVE, POOL, protection, tasks, POLICY.tasks
         ))
         if request and not total:
             low = mode == "guard" and decision["host_room_bytes"] < 2 * GIB
@@ -553,7 +598,7 @@ def select(
         # must not hold this slot while its supervisor is busy elsewhere.
         candidates.sort(key=lambda w: not (w.light and w.wanted <= 2))
     for w in candidates:
-        if mode == "elastic" and regular >= 4 and not w.light and not normal_ticket(w):
+        if mode == "elastic" and regular >= POLICY.caps[0] and not w.light and not normal_ticket(w):
             # Reserve the extra slots for normal jobs. Do not starve an aged heavy job.
             observe(w, "slots")
             if now - w.stamp >= AGING * 10**9:
@@ -578,7 +623,7 @@ def select(
             continue
         aged = now - w.stamp >= AGING * 10**9
         # Allow for more workers in existing scopes and for an entire new job.
-        if tasks + (96 if w.light else 160) > 576:
+        if tasks + POLICY.job_tasks(w.light) > POLICY.tasks:
             reason = "tasks"
             observe(w, reason)
             if aged:
@@ -634,8 +679,12 @@ def snapshot(group):
         reservations.append((readnum(g / "memory.max"), used))
         current = readnum(g / "pids.current")
         peak = readnum(g / "pids.peak") if (g / "pids.peak").exists() else current
-        tasks += max(current, peak, 32 if light else 64)
+        allowance = min(32 if light else 64, POLICY.job_tasks(light))
+        tasks += max(current, peak, allowance)
     _, free = host_memory()
+    free, remaining_tasks = available_room(group, free)
+    if remaining_tasks is not None:
+        tasks = max(tasks, POLICY.tasks - remaining_tasks)
     return (
         len(reservations) - fast,
         fast,
@@ -909,7 +958,7 @@ def spawn(cmd, unit, size):
     for value in (
         "CPUWeight=20" if light else "CPUWeight=10",
         "MemorySwapMax=0",
-        "TasksMax=96" if light else "TasksMax=160",
+        f"TasksMax={POLICY.job_tasks(light)}",
         "MemoryHigh=" + str(size * GIB * 3 // 4),
         "MemoryMax=" + str(size * GIB),
     ):
@@ -1007,7 +1056,13 @@ def status():
     """Report current limits and admissions without modifying the queue or slice."""
     group = pool_path()
     total, available = host_memory()
+    effective, task_room = available, None
+    if POLICY.host.ancestor_memory_bytes is not None or POLICY.host.ancestor_tasks is not None:
+        effective, task_room = available_room(group, available)
     data = dict(
+        policy=POLICY.describe(),
+        effective_available_bytes=effective,
+        ancestor_task_room=task_room,
         slice=SLICE,
         active=group.is_dir(),
         memory_total_bytes=total,
@@ -1023,6 +1078,7 @@ def status():
     if group.is_dir():
         _, used, active = pool_signals(group)
         data.update(
+            policy_matches=policy_matches(group),
             cpu_quota_percent=cpu_quota(group),
             pool_bytes=used,
             regular_scopes=sum(not light for _, light in active),
@@ -1145,7 +1201,6 @@ def launch(path, unit, begin, row, light, cmd, spec=None):
 
 
 def cli(args):
-    global RESERVE, MAX_JOB_GIB
     if fcntl is None or not sys.platform.startswith("linux"):
         raise RuntimeError("foreground scheduling requires Linux and fcntl")
     os.umask(0o077)
@@ -1163,7 +1218,7 @@ def cli(args):
         return in_scope(args[1], int(args[2]), args[5:], int(args[3]), args[4])
     else:
         return 64
-    RESERVE, MAX_JOB_GIB = memory_profile(host_memory()[0])
+    set_policy(derive_policy(discover_host(pool_path(), host_memory()[0]), os.environ))
     if args == ["--status"]:
         return status()
     if args[0] == "--":

@@ -1,5 +1,8 @@
 # Scheduling policy
 
+The tables describe a full-size workstation. See [worker limits](policy.md)
+for ancestor constraints, smaller budgets and the opt-in dedicated profile.
+
 The [Python implementation](../check_pool.py) combines a file-backed waiting queue, Linux pressure readings and kernel-enforced limits. Each caller supervises its own command. All callers for one Linux user share `osruncheck.slice` and `~/.local/state/os-run-check/`. Keep the state directory on a filesystem that supports local advisory file locks and atomic rename.
 
 ## One admission
