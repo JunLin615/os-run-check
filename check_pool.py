@@ -22,6 +22,7 @@ if __name__ == "__main__" and sys.flags.isolated:
 
 import job_events
 import wait_trace
+from decisions import DECISION_VERSION, decision, metadata, request_fields
 from job_events import scope_stats
 from job_grants import ActiveScope, ScopeBudget, available_cpus, child_environment, cpu_grant
 from job_spec import MAX_BYTES, JobSpec, parse_job
@@ -44,11 +45,14 @@ CTL = ["/usr/bin/systemctl", "--user"]
 TEAM = re.compile(r"[a-z0-9][a-z0-9_-]{0,23}")
 UNIT = re.compile(r"osrc_(?P<lane>[lnh])_(?P<team>" + TEAM.pattern + r")_[0-9a-f]{32}\.scope")
 HELP = """Usage: run-check [--] COMMAND [ARG ...]
+       run-check --plan [--] COMMAND [ARG ...]
        run-check --status
        run-check --help
 
 Run one foreground command in the per-user Linux validation pool.
 --status prints a read-only JSON snapshot. No service is started.
+--plan reports the current fit without submitting or reserving work.
+OS_CHECK_DECISION_FILE  new file for the final JSON decision, separate from child streams
 OS_CHECK_JOB         v1 JSON resource request (see docs/jobs.md)
 OS_CHECK_CLASS       auto (default), light, normal or heavy
 OS_CHECK_MEMORY_GIB  exact memory ceiling in GiB, 1 through max_job_gib
@@ -141,6 +145,16 @@ def policy_marker(group):
     return json.dumps(dict(inode=group.stat().st_ino, policy=POLICY.identity()), sort_keys=True)
 
 
+def controls_match(group, cpu):
+    return (
+        cpu in POLICY.cpu_tiers
+        and readnum(group / "memory.max") == POOL
+        and readnum(group / "memory.swap.max") == 0
+        and readnum(group / "cpu.weight") == 10
+        and readnum(group / "pids.max") == POLICY.tasks
+    )
+
+
 def configure():
     group = pool_path()
     creating = not group.exists()
@@ -163,13 +177,7 @@ def configure():
             timeout=8,
         )
         sp.run(CTL + ["start", SLICE], check=True, timeout=8)
-    if (
-        readnum(group / "memory.max") != POOL
-        or readnum(group / "memory.swap.max") != 0
-        or readnum(group / "cpu.weight") != 10
-        or readnum(group / "pids.max") != POLICY.tasks
-        or cpu_quota(group) not in POLICY.cpu_tiers
-    ):
+    if not controls_match(group, cpu_quota(group)):
         raise RuntimeError("unexpected pool controls, refusing unbounded execution")
     # configure runs under admit.lock. Publish after verifying every control.
     if creating or not (ROOT / "policy.json").exists():
@@ -431,7 +439,7 @@ def ticket(light, unit, joint=False, wanted=8, floor=4, spec=None):
             path.unlink(missing_ok=True)
 
 
-def requests(path):
+def requests(path, *, prune=True):
     waiting = []
     for p in path.parent.glob("[0-9]*-?-*.scope"):
         try:
@@ -440,7 +448,8 @@ def requests(path):
                 continue
             with p.open("r", encoding="ascii") as f:
                 if p != path and locked(f):
-                    p.unlink(missing_ok=True)
+                    if prune:
+                        p.unlink(missing_ok=True)
                     continue
                 raw = f.read(MAX_BYTES + 1)
             if len(raw) > MAX_BYTES:
@@ -790,6 +799,19 @@ def pool_signals(group):
     return psi, readnum(group / "memory.current"), active
 
 
+def evaluate_fit(waiting, path, cpu, psi, host, local, io, usage, current, active):
+    """Shared snapshot evaluation. Only launch may commit the result under admit.lock."""
+    caps, mode = memory_mode(cpu, psi, host, local, io, usage, current)
+    caps, mode = elastic(caps, mode, cpu, psi, host, local, io, usage, current, waiting)
+    now = time.monotonic_ns()
+    detail = {}
+    pick = select(
+        waiting, now, caps, *usage, active, previous_turns(), mode,
+        path=path, decision=detail, cpu_percent=cpu,
+    )
+    return pick, detail, caps, mode, now
+
+
 def admission(group, path, row):
     waiting = requests(path)
     cpu = cpu_quota(group)
@@ -803,16 +825,11 @@ def admission(group, path, row):
         try:
             usage = snapshot(group)
             local, current, active = pool_signals(group)
-            caps, mode = memory_mode(cpu, psi, host, local, io, usage, current)
-            caps, mode = elastic(caps, mode, cpu, psi, host, local, io, usage, current, waiting)
         except (FileNotFoundError, ProcessLookupError, KeyError):
             row["admission"] = {"blocker": "unknown"}
             return 0, cpu, "settling"
-        now = time.monotonic_ns()
-        decision = {}
-        winner, size, reason = select(
-            waiting, now, caps, *usage, active, previous_turns(), mode,
-            path=path, decision=decision, cpu_percent=cpu,
+        (winner, size, reason), decision, caps, mode, now = evaluate_fit(
+            waiting, path, cpu, psi, host, local, io, usage, current, active
         )
         # A provisional winner has to pass the post-tuning recheck.
         if decision["blocker"] != "ready" or attempt:
@@ -1226,6 +1243,80 @@ def status():
     print(json.dumps(data, indent=2))
 
 
+def plan(cmd):
+    """Model one new ticket at the observed quota. Never start or retune a slice."""
+    if os.getenv("OS_CHECK_BACKEND", "local") != "local":
+        raise ValueError("--plan supports only the local backend")
+    try:
+        spec = job_for(cmd)
+        if spec is None:
+            team, priority = labels()
+            kind, target, floor = demand(cmd)
+        else:
+            team, priority = spec.team, spec.priority
+            kind, target, floor = spec.kind, spec.memory_gib, spec.memory_min_gib
+    except ValueError:
+        # Distinguish a syntactically valid oversized request from malformed JSON.
+        wide = parse_job(os.getenv("OS_CHECK_JOB", '{"version":1}'),
+                         auto_class=classify(cmd, "auto"), max_job_gib=2**31 - 1, env=os.environ)
+        if wide.memory_gib <= MAX_JOB_GIB:
+            raise
+        fields = request_fields(wide, wide.kind, wide.memory_gib, wide.memory_min_gib)
+        return decision(fields, "impossible", "memory_limit")
+    fields = request_fields(spec, kind, target, floor)
+    light = kind == "light"
+    if spec and spec.cpu_min > job_cpu_limit(light):
+        return decision(fields, "impossible", "cpu_limit")
+    group = pool_path()
+    stamp = time.monotonic_ns()
+    path = ROOT / "queue" / f"{stamp:020d}-{'L' if light else 'R'}-{unit_name(kind, team)}"
+    probe = Request(path, stamp, light, priority == "joint", target, floor, spec)
+    try:
+        if group.is_dir():
+            if not policy_matches(group):
+                return decision(fields, "impossible", "policy_conflict")
+            cpu = cpu_quota(group)
+            if not controls_match(group, cpu):
+                return decision(fields, "impossible", "pool_controls")
+            usage = snapshot(group)
+            local, current, active = pool_signals(group)
+        else:
+            cpu = POLICY.cpu_tiers[0]
+            free, remaining = available_room(group, host_memory()[1])
+            tasks = max(0, POLICY.tasks - remaining) if remaining is not None else 0
+            usage = 0, 0, [], free, tasks
+            local, current, active = 0, 0, []
+        waiting = requests(path, prune=False)
+        if spec and spec.job_id and spec.attempt_id:
+            for item in waiting:
+                if (item.spec and item.spec.job_id == spec.job_id
+                        and item.spec.attempt_id == spec.attempt_id):
+                    age = max(0, time.monotonic_ns() - item.stamp) / 1e9
+                    return decision(fields, "pending", "already_queued", age=round(age, 3))
+        waiting.append(probe)
+        (winner, size, _), detail, *_ = evaluate_fit(
+            waiting, path, cpu, pressure("cpu", "some"), pressure("memory", "full"),
+            local, pressure("io", "full"), usage, current, active,
+        )
+    except (FileNotFoundError, ProcessLookupError, KeyError):
+        return decision(fields, "pending", "settling")
+    if winner is not probe:
+        return decision(fields, "pending", detail["blocker"])
+    cpus = detail["granted_cpus"]
+    blocker = "cpu" if cpus < fields["cpu_preferred"] else None
+    if not blocker and size < target:
+        blocker = detail.get("memory_reason", "memory")
+    result = decision(fields, "ready", blocker, cpus=cpus, memory=size)
+    if spec and os.getenv("OS_CHECK_DURATION_ADVICE") == "1":
+        from duration_advice import advise
+
+        # Smaller widths fit this same snapshot. Never infer a future release.
+        offers = [dict(cpus=n, memory_gib=size, wait_s=0, profile=POLICY.profile)
+                  for n in sorted({spec.cpu_min, cpus})]
+        result["duration_advice"] = advise(spec, offers)
+    return result
+
+
 def main(cmd):
     if MAX_JOB_GIB < 2:
         raise RuntimeError("host cannot accommodate 2 GiB after the system reserve")
@@ -1255,14 +1346,23 @@ def main(cmd):
     row.update(job_events.request_fields(
         unit, request, floor, LIGHT_WAIT if light else WAIT, POLICY.profile, spec
     ))
+    with metadata(request_fields(spec, kind, request, floor), row) as result:
+        return submit(cmd, unit, begin, row, light, spec, result)
+
+
+def submit(cmd, unit, begin, row, light, spec, completion):
     start = None
     try:
-        with ticket(light, unit, priority == "joint", request, floor, spec) as path:
+        with ticket(light, unit, row["priority"] == "joint",
+                    row["requested_gib"], row["floor_gib"], spec) as path:
             result = launch(path, unit, begin, row, light, cmd, spec)
         if result is None:
+            completion.update(state="deferred", exit=75)
             return 75
         proc, group, start = result
-        return watch(proc, group, unit, row, start)
+        rc = watch(proc, group, unit, row, start)
+        completion.update(state="failed" if row.get("child_started") is False else "finished", exit=rc)
+        return rc
     except (KeyboardInterrupt, OSError, RuntimeError, KeyError, StopIteration, sp.SubprocessError) as exc:
         cancelled = isinstance(exc, KeyboardInterrupt)
         now = time.monotonic()
@@ -1331,7 +1431,8 @@ def launch(path, unit, begin, row, light, cmd, spec=None):
         trace.finish()
         if trace.reason == "lock":
             reason = "lock"
-        log(**row, event="deferred", exit=75, reason=reason)
+        row.update(reason=reason, child_started=False)
+        log(**row, event="deferred", exit=75)
         print("run-check: deferred before launch:", reason, file=sys.stderr)
         return None
 
@@ -1358,11 +1459,17 @@ def cli(args):
     set_policy(derive_policy(discover_host(pool_path(), host_memory()[0]), os.environ))
     if args == ["--status"]:
         return status()
-    if args[0] == "--":
+    planning = args[:1] == ["--plan"]
+    if planning:
+        args = args[1:]
+    if args[:1] == ["--"]:
         args = args[1:]
     if not args or args[0].startswith("-"):
         print(HELP, file=sys.stderr)
         return 64
+    if planning:
+        print(json.dumps(plan(args), separators=(",", ":")))
+        return 0
     from worker import foreground
 
     return foreground(args, main, backend=os.environ.get("OS_CHECK_BACKEND", "local"))
