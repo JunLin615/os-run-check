@@ -594,7 +594,7 @@ def select(
             protected_bytes(request, now, regular, fast, queued_fast, total) if request else 0
         )
         decision.update(wait_trace.snapshot(
-            request, caps, reservations, free, RESERVE, POOL, protection, tasks, 576
+            request, caps, reservations, free, RESERVE, POOL, protection, tasks, POLICY.tasks
         ))
         if request and not total:
             low = mode == "guard" and decision["host_room_bytes"] < 2 * GIB
