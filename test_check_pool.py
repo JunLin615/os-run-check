@@ -111,6 +111,7 @@ class PoolChecks(unittest.TestCase):
             os.environ.update(OS_CHECK_TEAM="core", OS_CHECK_PRIORITY="other")
             self.assertRaises(ValueError, pool.labels)
 
+    @unittest.skipUnless(pool.fcntl, "requires flock")
     def test_live_and_abandoned_ticket(self):
         import fcntl
 
@@ -265,6 +266,7 @@ class PoolChecks(unittest.TestCase):
             (light, 2),
         )
 
+    @unittest.skipUnless(pool.fcntl, "requires flock")
     def test_ticket_preserves_submission_time_and_size(self):
         self.assertGreater(pool.LIGHT_WAIT, 90)
         self.assertGreater(pool.WAIT, pool.LIGHT_WAIT)
@@ -332,6 +334,8 @@ class ElasticAndGuardChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pool.guard(name, 1, 1, "0", 2, "0")
         self.assertIsNone(pool.birth(999999999))
+        if not Path("/proc/self/stat").exists():
+            self.skipTest("requires Linux process start ticks")
         self.assertTrue(pool.birth(os.getpid()))
         with self.assertRaises(RuntimeError):
             pool.arm_guard(None, os.getpid(), "0")
@@ -365,6 +369,7 @@ class PublicInterface(unittest.TestCase):
                 os.environ["OS_CHECK_MEMORY_GIB"] = v
                 self.assertRaises(ValueError, pool.demand, ["true"])
 
+    @unittest.skipUnless(pool.fcntl, "requires flock")
     def test_log_excludes_argv_and_output(self):
         with TemporaryDirectory() as tmp, patch.object(pool, "ROOT", Path(tmp)), patch.dict(
             os.environ, {}, clear=True
@@ -402,6 +407,7 @@ class PublicInterface(unittest.TestCase):
             self.assertEqual(state["available_bytes"], 59 * G)
             self.assertEqual(list(Path(d).iterdir()), [])
 
+    @unittest.skipUnless(pool.fcntl, "requires flock")
     def test_deferral_runs_no_command(self):
         with TemporaryDirectory() as d, patch.object(pool, "ROOT", Path(d)), patch.object(
             pool, "LIGHT_WAIT", 0
