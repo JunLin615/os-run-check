@@ -29,6 +29,7 @@ fail before publishing a ticket. Invalid requests return 64.
 | `memory_gib` | Exact whole-GiB request, from 1 to the host's maximum, unless a lower minimum is specified. One GiB is 2³⁰ bytes. |
 | `memory_min_gib` | Requires `memory_gib`. A value from 1 through the target permits any whole-GiB grant between them. |
 | `expected_gib` | Optional expected use, from 1 to the target. This hint alone cannot reduce the floor. |
+| `small_job` | Boolean, default false. [Small normal jobs](small-jobs.md) with a family and a 1 GiB estimate can use a strict 2 GiB grant. |
 | `estimate_s` | Optional duration hint in seconds at the preferred CPU grant, 1–86400. It never sets a deadline. |
 | `queue_s` | Monotonic admission budget in seconds, 0–86400. Defaults to 240 for light and 480 otherwise. Zero tries once without queue retries. |
 | `timeout_s` | Hard execution budget in seconds, 1–86400, default 600. Queue time does not consume it. |

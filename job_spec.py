@@ -1,6 +1,6 @@
 """Versioned job requests. Parsing has no dependency on a live worker."""
 
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 import json
 import re
 
@@ -31,10 +31,18 @@ class JobSpec:
     attempt_id: str | None = None
     run_id: str | None = None
     version: int = 1
+    small_job: bool = False
+
+    @property
+    def known_small(self):
+        return (self.small_job and self.kind == "normal" and self.family is not None
+                and self.expected_gib == 1)
 
     def to_dict(self):
         """Resolved values for a ticket, independent of the reader's environment."""
         data = {k: v for k, v in asdict(self).items() if v is not None}
+        if not self.small_job:
+            del data["small_job"]
         data["class"] = data.pop("kind")
         return data
 
@@ -94,6 +102,7 @@ def parse_job(raw, *, auto_class="normal", max_job_gib=20, env=None):
     if mode not in ("serial", "workers", "threads") or (mode == "serial" and cpu_max > 1):
         raise ValueError("invalid mode for CPU range")
 
+    implicit_memory = False
     if "memory_gib" in data:
         target = integer("memory_gib", None, 1, max_job_gib)
         floor = integer("memory_min_gib", target, 1, target)
@@ -106,6 +115,7 @@ def parse_job(raw, *, auto_class="normal", max_job_gib=20, env=None):
                 raise ValueError("invalid memory environment setting")
             target = floor = int(hint)
         else:
+            implicit_memory = True
             target = min({"light": 2, "normal": 8, "heavy": 20}[kind], max_job_gib)
             floor = min(4, target)
     if kind == "light" and (target > 4 or cpu_max > 1):
@@ -119,8 +129,12 @@ def parse_job(raw, *, auto_class="normal", max_job_gib=20, env=None):
         extra["expected_gib"] = integer("expected_gib", None, 1, target)
     if "estimate_s" in data:
         extra["estimate_s"] = integer("estimate_s", None, 1, 86400)
-    return JobSpec(
+    small_job = data.get("small_job", False)
+    if type(small_job) is not bool:
+        raise ValueError("small_job must be a boolean")
+    spec = JobSpec(
         kind=kind,
+        small_job=small_job,
         team=team,
         priority=priority,
         cpu_min=cpu_min,
@@ -133,3 +147,6 @@ def parse_job(raw, *, auto_class="normal", max_job_gib=20, env=None):
         timeout_s=integer("timeout_s", 600, 1, 86400),
         **extra,
     )
+    if implicit_memory and spec.known_small:
+        return replace(spec, memory_min_gib=min(2, target))
+    return spec
