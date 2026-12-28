@@ -1116,7 +1116,9 @@ def cli(args):
     if not args or args[0].startswith("-"):
         print(HELP, file=sys.stderr)
         return 64
-    return main(args)
+    from worker import foreground
+
+    return foreground(args, main, backend=os.environ.get("OS_CHECK_BACKEND", "local"))
 
 
 if __name__ == "__main__":
