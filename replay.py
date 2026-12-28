@@ -248,12 +248,28 @@ def percentiles(values):
 
 
 def simulate(jobs, node=Node(), policy="5.1", *, backfill=None):
-    """Advance only at arrivals, completions, aging boundaries and pressure recovery."""
+    """Compare optional offline backfill against the same arrivals with ordinary drain."""
     if policy not in POLICIES:
         raise ValueError("unknown policy")
-    if any(j.after is not None for j in jobs):
+    jobs = tuple(jobs)
+    baseline = _simulate(jobs, node, policy, None)
+    if backfill is None:
+        return baseline
+    if baseline["arrivals"] != "fixed":
         # Backfill can itself advance dependent arrivals, invalidating the bound.
-        backfill = None
+        return dict(baseline, backfill="fixed_arrivals_required")
+    candidate = _simulate(jobs, node, policy, backfill)
+    # Even a job that finishes before the next release can change team rotation.
+    # This counterfactual safeguard requires a complete, fixed offline trace.
+    for before, after in zip(baseline["waits_s"], candidate["waits_s"]):
+        if before is not None and (after is None or (after >= pool.AGING and after > before)):
+            return dict(baseline, backfill="protected_wait")
+    changed = baseline["waits_s"] != candidate["waits_s"]
+    return dict(candidate, backfill="bounded" if changed else "unchanged")
+
+
+def _simulate(jobs, node, policy, backfill):
+    """Advance only at arrivals, completions, aging boundaries and pressure recovery."""
     n = len(jobs)
     ready = [round(j.arrival_s * NS) for j in jobs]
     waits = [None] * n
