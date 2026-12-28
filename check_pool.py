@@ -1,7 +1,10 @@
 """Foreground jobs in a shared systemd user slice on Linux cgroup v2."""
 
 from contextlib import contextmanager
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Pure policy and replay are also usable off Linux.
+    fcntl = None
 import json
 import os
 from pathlib import Path
@@ -13,6 +16,10 @@ import time
 import uuid
 from typing import NamedTuple
 from datetime import datetime, timezone
+
+if __name__ == "__main__" and sys.flags.isolated:
+    # -I excludes the script's directory. Only load helpers from this checkout.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import wait_trace
 
@@ -1076,6 +1083,8 @@ def launch(path, unit, begin, row, light, cmd):
 
 def cli(args):
     global RESERVE, MAX_JOB_GIB
+    if fcntl is None or not sys.platform.startswith("linux"):
+        raise RuntimeError("foreground scheduling requires Linux and fcntl")
     os.umask(0o077)
     if args[:1] == ["--command"]:
         args = args[1:]
