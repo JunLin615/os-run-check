@@ -1,5 +1,6 @@
 """Foreground jobs in a shared systemd user slice on Linux cgroup v2."""
 
+from collections import Counter
 from contextlib import contextmanager
 try:
     import fcntl
@@ -27,6 +28,7 @@ from job_events import scope_stats
 from job_grants import ActiveScope, ScopeBudget, available_cpus, child_environment, cpu_grant
 from job_spec import MAX_BYTES, JobSpec, parse_job
 from policy import GIB, Host, available_room, derive_policy, discover_host, memory_profile
+from team_shares import shares
 
 ROOT = Path.home() / ".local" / "state" / "os-run-check"
 SLICE = "osruncheck.slice"
@@ -138,6 +140,7 @@ def policy_matches(group):
     except FileNotFoundError:
         # Permit migration of an unmarked 5.1 pool only with its old limits.
         return (POLICY.profile == "workstation" and not POLICY.headroom_bytes
+                and not POLICY.team_weights
                 and POOL == 24 * GIB and POLICY.tasks == 576 and POLICY.cpu_percent == 600)
 
 
@@ -492,17 +495,21 @@ def rank(item, now):
 
 
 def ordered(waiting, now, running, turns):
-    # With multiple teams, compare active share and last admission within each tier.
-    # Aging, joint work and an empty light lane have explicit priority.
-    def key(w):
-        aged = now - w.stamp >= AGING * 10**9
-        light_first = w.light and not any(fast for _, fast in running)
-        tier = 0 if aged else 1 if w.joint else 2
-        active = sum(t == w.team and fast == w.light for t, fast in running)
-        return (tier, not light_first, active, turns.get(w.team, 0), rank(w, now))
-
     if len({w.team for w in waiting}) <= 1:
         return sorted(waiting, key=lambda w: rank(w, now))
+    lanes = Counter((team, light) for team, light in running)
+    light_busy = any(light for _, light in lanes)
+    load = shares(running, POLICY) if POLICY.team_weights else {}
+
+    def key(w):
+        aged = now - w.stamp >= AGING * 10**9
+        if aged and POLICY.team_weights:
+            return (0, rank(w, now))
+        light_first = w.light and not light_busy
+        tier = 0 if aged else 1 if w.joint else 2
+        return (tier, load.get(w.team, 0), not light_first, lanes[w.team, w.light],
+                turns.get(w.team, 0), rank(w, now))
+
     return sorted(waiting, key=key)
 
 
@@ -673,7 +680,11 @@ def select(
     reason = "slots"
     drain = False
     candidates = ordered(waiting, now, running, turns or {})
-    if mode in ("limited", "backfill") and not fast:
+    if POLICY.team_weights and candidates and now - candidates[0].stamp >= AGING * 10**9:
+        # No live completion bound is known. Let the oldest request drain
+        # capacity even if younger tickets claim to finish in one second.
+        candidates = candidates[:1]
+    elif mode in ("limited", "backfill") and not fast:
         # The first small check uses dedicated space. A regular ticket
         # must not hold this slot while its supervisor is busy elsewhere.
         candidates.sort(key=lambda w: not (w.light and w.wanted <= 2))

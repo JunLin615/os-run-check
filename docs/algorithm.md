@@ -21,6 +21,10 @@ For multiple teams, `ordered` compares age tier, then joint versus ordinary work
 
 The selection loop can skip a job that does not fit. When an older regular job needs memory, younger regular jobs can be held back while reservations drain. A small light check can still use reserved space. A busy queue cannot evict a running job.
 
+Opt in to [weighted team shares](team-shares.md) to compare active CPU grants,
+memory reservations and job counts. In this mode, once a request has aged,
+younger jobs wait for it to start or leave the queue, including light jobs.
+
 ## Memory accounting
 
 `memory_profile` reserves one quarter of `MemTotal`, rounded up to whole GiB and capped at 16 GiB. The maximum exact request is the smaller of 20 GiB and the remaining whole GiB on the host. At least 2 GiB must remain after the reserve. `--status` shows the computed values. The 24 GiB pool ceiling is an upper bound on all managed scopes together.
