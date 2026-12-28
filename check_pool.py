@@ -23,6 +23,7 @@ if __name__ == "__main__" and sys.flags.isolated:
 import job_events
 import wait_trace
 from job_events import scope_stats
+from job_grants import ActiveScope, ScopeBudget, available_cpus, child_environment, cpu_grant
 from job_spec import MAX_BYTES, JobSpec, parse_job
 from policy import GIB, Host, available_room, derive_policy, discover_host, memory_profile
 
@@ -372,10 +373,15 @@ def job_for(cmd):
     return parse_job(raw, auto_class=classify(cmd, "auto"), max_job_gib=MAX_JOB_GIB, env=os.environ)
 
 
+def job_cpu_limit(light):
+    # Leave room for the scope supervisor, GNU timeout and the payload's parent.
+    return min(POLICY.cpu_percent // 100, POLICY.job_tasks(light) - 3, 1 if light else 65536)
+
+
 def validate_grant(spec):
-    # A request must never appear to have been enforced by an older supervisor.
-    if spec.mode != "serial" or spec.timeout_s != 600:
-        raise ValueError("this supervisor requires serial mode and timeout_s=600")
+    limit = job_cpu_limit(spec.kind == "light")
+    if spec.cpu_min > limit:
+        raise ValueError(f"cpu_min exceeds this worker's per-job limit of {limit}")
 
 
 def unit_name(kind, team):
@@ -621,12 +627,15 @@ def select(
     mode="normal",
     path=None,
     decision=None,
+    cpu_percent=None,
 ):
     """Pick one feasible request. The caller holds admit.lock."""
     reg_cap, fast_cap, total = caps
+    available = available_cpus(POLICY.cpu_percent if cpu_percent is None else cpu_percent, running)
     queued_fast = any(w.light for w in waiting)
     request = None
     if decision is not None:
+        decision.update(cpu_available=available, granted_cpus=0)
         request = next((w for w in waiting if w.path == path), None)
         protection = (
             protected_bytes(request, now, regular, fast, queued_fast, total) if request else 0
@@ -684,6 +693,13 @@ def select(
             observe(w, "slots")
             continue
         aged = now - w.stamp >= AGING * 10**9
+        grant = cpu_grant(w.spec, min(available, job_cpu_limit(w.light)), w.light)
+        if not grant:
+            reason = "cpu"
+            observe(w, reason)
+            if aged:
+                break
+            continue
         # Allow for more workers in existing scopes and for an entire new job.
         if tasks + POLICY.job_tasks(w.light) > POLICY.tasks:
             reason = "tasks"
@@ -723,7 +739,7 @@ def select(
                     if size < desired:
                         memory_reason = wait_trace.memory_blocker(decision, desired * GIB)
                     decision.update(blocker="ready", grant_gib=size, reservation_gib=size,
-                                    ceiling_gib=size, memory_reason=memory_reason)
+                                    ceiling_gib=size, memory_reason=memory_reason, granted_cpus=grant)
             return w, size, "ready"
         if w is request:
             observe(w, wait_trace.memory_blocker(decision, w.floor * GIB))
@@ -766,7 +782,11 @@ def snapshot(group):
 def pool_signals(group):
     lines = (group / "memory.pressure").read_text().splitlines()
     psi = float(next(l for l in lines if l.startswith("full ")).split()[1].split("=")[1])
-    active = [(unit_team(p.name), p.name.startswith(FAST_PREFIX)) for p in group.glob("*.scope")]
+    active = [
+        ActiveScope(unit_team(p.name), p.name.startswith(FAST_PREFIX),
+                    ((cpu_quota(p) or 100) + 99) // 100, readnum(p / "memory.max"))
+        for p in group.glob("*.scope")
+    ]
     return psi, readnum(group / "memory.current"), active
 
 
@@ -791,7 +811,8 @@ def admission(group, path, row):
         now = time.monotonic_ns()
         decision = {}
         winner, size, reason = select(
-            waiting, now, caps, *usage, active, previous_turns(), mode, path=path, decision=decision
+            waiting, now, caps, *usage, active, previous_turns(), mode,
+            path=path, decision=decision, cpu_percent=cpu,
         )
         # A provisional winner has to pass the post-tuning recheck.
         if decision["blocker"] != "ready" or attempt:
@@ -818,11 +839,19 @@ def admission(group, path, row):
             active_light=usage[1],
             queue_size=len(waiting),
         )
+        # A cold, reduced quota must not pin the first multi-CPU request.
+        # Retry once, preserving both queue age and the final admission pass.
+        if (not attempt and winner is None and cpu < POLICY.cpu_percent
+                and decision["blocker"] == "cpu"):
+            cpu, psi = tune(group)
+            waiting = requests(path)
+            continue
         if winner is None:
             return 0, cpu, reason
         if winner.path != path:
             return 0, cpu, "queue"
         if attempt:
+            row["granted_cpus"] = decision["granted_cpus"]
             return size, cpu, reason
         # Read fresh PSI and recheck limits, live scopes and the original tickets.
         cpu, psi = tune(group)
@@ -838,7 +867,7 @@ def birth(pid):
         return None
 
 
-def arm_guard(g, owner, born):
+def arm_guard(g, owner, born, budget=ScopeBudget(0, 600)):
     # The short-lived guard starts before the command. It must
     # survive a killed caller, process group or memory-throttled test scope.
     if birth(owner) != born:
@@ -852,7 +881,7 @@ def arm_guard(g, owner, born):
         "-p",
         "Type=exec",
         "-p",
-        "RuntimeMaxSec=650s",
+        f"RuntimeMaxSec={budget.guard_s}s",
         "-p",
         "MemoryMax=64M",
         "-p",
@@ -1005,7 +1034,7 @@ def confirm_scope(proc, group, unit, size, row):
     row.update(child_started=False, reason="launch-failed")
 
 
-def in_scope(unit, size, cmd, owner, born):
+def in_scope(unit, size, cmd, owner, born, budget):
     # Read kernel high-water marks before the last process leaves the scope.
     g = Path("/sys/fs/cgroup" + Path("/proc/self/cgroup").read_text().strip().split("::", 1)[1])
     if (
@@ -1017,11 +1046,12 @@ def in_scope(unit, size, cmd, owner, born):
         or readnum(g / "memory.swap.max") != 0
     ):
         raise RuntimeError("invalid test scope")
-    arm_guard(g, owner, born)
+    budget.verify_cpu(g)
+    arm_guard(g, owner, born, budget)
     await_permit(unit, owner, born)
     started = None
     try:
-        rc = sp.call(["/usr/bin/timeout", "--kill-after=10s", "--", "600s", *cmd])
+        rc = sp.call(budget.timeout_command(cmd))
         # GNU timeout can return its own failure codes before executing the child.
         if rc >= 0 and rc not in (125, 126, 127):
             started = True
@@ -1034,7 +1064,12 @@ def in_scope(unit, size, cmd, owner, born):
     return rc if rc >= 0 else 128 - rc
 
 
-def spawn(cmd, unit, size):
+def spawn(cmd, unit, size, spec=None, granted_cpus=1):
+    light = unit.startswith(FAST_PREFIX)
+    if spec and not spec.cpu_min <= granted_cpus <= min(spec.cpu_max, job_cpu_limit(light)):
+        raise RuntimeError("invalid CPU grant at launch")
+    budget = ScopeBudget(granted_cpus if spec else int(light), spec.timeout_s if spec else 600)
+    env = child_environment(os.environ, granted_cpus, spec.mode if spec else "serial")
     args = [
         "/usr/bin/systemd-run",
         "--user",
@@ -1042,15 +1077,14 @@ def spawn(cmd, unit, size):
         "--quiet",
         "--collect",
         "-p",
-        "RuntimeMaxSec=630s",
+        f"RuntimeMaxSec={budget.runtime_s}s",
         "-p",
         "TimeoutStopSec=5s",
         "--slice=" + SLICE,
         "--unit=" + unit,
     ]
-    light = unit.startswith(FAST_PREFIX)
-    if light:
-        args.extend(["-p", "CPUQuota=100%"])
+    if budget.cpus:
+        args.extend(["-p", f"CPUQuota={budget.cpus * 100}%"])
     for value in (
         "CPUWeight=20" if light else "CPUWeight=10",
         "MemorySwapMax=0",
@@ -1074,8 +1108,11 @@ def spawn(cmd, unit, size):
             str(size),
             str(os.getpid()),
             birth(os.getpid()),
+            str(budget.cpus),
+            str(budget.timeout_s),
             *cmd,
-        ]
+        ],
+        env=env,
     )
 
 
@@ -1264,7 +1301,10 @@ def launch(path, unit, begin, row, light, cmd, spec=None):
                         start = time.monotonic()
                         trace.finish(start)
                         row.update(initial_cpu_percent=cpu, limit_gib=size)
-                        proc = spawn(cmd, unit, size)
+                        if spec:
+                            proc = spawn(cmd, unit, size, spec, row["granted_cpus"])
+                        else:
+                            proc = spawn(cmd, unit, size)
                         confirm_scope(proc, group, unit, size, row)
                         trace.launched()
                         try:
@@ -1281,7 +1321,7 @@ def launch(path, unit, begin, row, light, cmd, spec=None):
             # A non-winning caller yields promptly to the selected owner.
             if try_now:
                 break
-            if reason in ("slots", "memory", "pressure", "tasks") and not light:
+            if reason in ("slots", "memory", "pressure", "tasks", "cpu") and not light:
                 delay = random.uniform(1.1, 2.1)
             else:
                 delay = random.uniform(0.25, 0.55) if light else random.uniform(0.45, 0.9)
@@ -1310,8 +1350,9 @@ def cli(args):
             return 0
     elif len(args) == 7 and args[0] == "--guard":
         return guard(*args[1:])
-    elif len(args) >= 6 and args[0] == "--inside":
-        return in_scope(args[1], int(args[2]), args[5:], int(args[3]), args[4])
+    elif len(args) >= 8 and args[0] == "--inside":
+        budget = ScopeBudget(int(args[5]), int(args[6]))
+        return in_scope(args[1], int(args[2]), args[7:], int(args[3]), args[4], budget)
     else:
         return 64
     set_policy(derive_policy(discover_host(pool_path(), host_memory()[0]), os.environ))
