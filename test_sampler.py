@@ -65,7 +65,7 @@ def burst(n):
             pressure=lambda *a: 0, snapshot=lambda g: (0, 0, [], 64 * pool.GIB, 0),
             pool_signals=lambda g: (0, 0, []), spawn=spawn,
             readnum=lambda p: 2 * pool.GIB, note_turn=lambda team: None, log=lambda **kw: None,
-        ), patch.object(pool.os, "cpu_count", return_value=16), patch.object(
+        ), patch.object(
             pool.sp, "run", side_effect=AssertionError("unexpected quota change")
         ):
             for i in range(n):
