@@ -1114,7 +1114,7 @@ def main(cmd):
         priority=priority,
     )
     row.update(job_events.request_fields(
-        unit, request, floor, LIGHT_WAIT if light else WAIT, "workstation", spec
+        unit, request, floor, LIGHT_WAIT if light else WAIT, POLICY.profile, spec
     ))
     start = None
     try:
