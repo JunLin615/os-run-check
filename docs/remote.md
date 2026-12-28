@@ -44,6 +44,20 @@ request still enters the local queue through `run-check` for current
 capacity, pressure and enforceable scope limits. This direct path uses no
 inventory heartbeat and makes no advance cluster reservation.
 
+Version 1 accepts an explicit `memory_gib` from 1 through 2,147,483,647
+whole GiB, the same integer range used by `--plan` to diagnose oversized
+requests. Omitting it keeps the [job defaults](jobs.md) of 2 GiB for light,
+4–8 GiB for normal and 4–20 GiB for heavy jobs. Eligible [small jobs](small-jobs.md)
+can still receive a 2 GiB grant.
+
+Before staging, the worker checks the full target against both enrollment
+and the [effective job limit](policy.md) for its profile and parent cgroups.
+For example, a 32 GiB target requires a dedicated worker enrolled for at
+least 32 GiB with at least that much capacity after reserves. A workstation
+allows at most 20 GiB per job. The local scheduler checks current limits
+again at admission. Only an explicit lower `memory_min_gib` permits a
+smaller grant for an explicit target.
+
 The worker forwards only its own `HOME`, `USER`, `LOGNAME`, `XDG_RUNTIME_DIR`
 and `DBUS_SESSION_BUS_ADDRESS` when present. It sets a fixed system PATH,
 C.UTF-8 locale, profile, resolved job JSON and private decision file.

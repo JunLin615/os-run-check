@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 if __name__ == "__main__":
     sys.path.insert(0, str(HERE))
 
-from job_spec import parse_job
+from job_spec import MAX_REQUEST_GIB, parse_job
 from lease_store import Key, LeaseStore
 from placement import Requirements
 from remote_stream import MARKER, exchange, packet, read_frame, ssh_command, supervise
@@ -52,7 +52,7 @@ def prepare(worker_id, config, argv):
         raise ValueError("unknown remote field")
     if config.get("stdin", "null") != "null":
         raise ValueError("remote stdin must be null")
-    job = parse_job(json.dumps(config["job"]))
+    job = parse_job(json.dumps(config["job"]), max_job_gib=MAX_REQUEST_GIB)
     Key(job.job_id, job.attempt_id, worker_id)
     paths = workspace.validate_paths(config.get("artifacts", []))
     snapshot = workspace.build_snapshot(
@@ -70,7 +70,7 @@ def identity(request):
 
 def validate_offer(request, policy):
     key = identity(request)
-    job = parse_job(json.dumps(request["job"]))
+    job = parse_job(json.dumps(request["job"]), max_job_gib=MAX_REQUEST_GIB)
     # Authorize the entire requested range before local admission can choose a grant.
     offer = Requirements.from_job(job, cpus=job.cpu_max, workspace="snapshot")
     submission = Submission(offer.job_id, offer.attempt_id, request["version"],
@@ -168,17 +168,24 @@ def envelope(request, outcome, artifacts=None):
 
 
 def execute(request, policy, control, output):
+    from check_pool import current_host
+    from policy import derive_policy
+
     key = identity(request)
     claimed = False
     try:
         job = validate_offer(request, policy)
+        # Refuse before claiming an attempt. The wrapper checks fresh limits again.
+        profile = policy.get("profile", "workstation")
+        destination = derive_policy(current_host(), {"OS_CHECK_PROFILE": profile})
+        if job.memory_gib > destination.max_job_gib:
+            raise ValueError("offer exceeds destination memory limit")
         with workspace.stage(request["snapshot"], dependency=policy["dependency"]) as cwd:
             store = ledger("worker.sqlite")
             claim(store, key)
             claimed = True
             try:
-                result = local_run(request, job, policy.get("profile", "workstation"),
-                                   cwd, store, control, output)
+                result = local_run(request, job, profile, cwd, store, control, output)
             except BaseException:
                 store.unreachable(key)
                 raise

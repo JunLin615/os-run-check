@@ -6,6 +6,8 @@ import re
 
 
 MAX_BYTES = 4096
+# Syntax bound for remote offers and plan diagnostics, never a host grant.
+MAX_REQUEST_GIB = 2**31 - 1
 LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,23}")
 IDENTIFIER = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
