@@ -33,6 +33,37 @@ def events(unit):
 
 
 class LiveChecks(unittest.TestCase):
+    def test_v1_worker_quota_and_exit(self):
+        probe = """
+import json, os, sys
+from pathlib import Path
+g = Path('/sys/fs/cgroup' + Path('/proc/self/cgroup').read_text().strip().split('::',1)[1])
+print(json.dumps([g.name, (g / 'cpu.max').read_text().split(),
+                  os.environ['OS_CHECK_GRANTED_CPUS'], os.environ['OPENBLAS_NUM_THREADS'],
+                  os.environ['PYTEST_XDIST_AUTO_NUM_WORKERS']]))
+sys.exit(75)
+"""
+        env = environment()
+        env["OS_CHECK_JOB"] = json.dumps({
+            "version": 1, "class": "normal", "mode": "workers",
+            "cpu_min": 1, "cpu_preferred": 4, "timeout_s": 15, "queue_s": 15,
+        })
+        env["PYTEST_XDIST_AUTO_NUM_WORKERS"] = "2"
+        result = subprocess.run(
+            [WRAPPER, "python3", "-c", probe], env=env,
+            text=True, capture_output=True, timeout=45,
+        )
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertTrue(result.stdout, result.stderr)
+        name, cpu, grant, threads, workers = json.loads(result.stdout)
+        self.assertTrue(UNIT.fullmatch(name))
+        self.assertIn(int(grant), range(1, 5))
+        self.assertEqual(int(cpu[0]), int(grant) * int(cpu[1]))
+        self.assertEqual((threads, int(workers)), ("1", min(2, int(grant))))
+        row = events(name)[-1]
+        self.assertEqual((row["event"], row["exit"]), ("finished", 75))
+        self.assertEqual(row["granted_cpus"], int(grant))
+
     def test_actual_limits_io_and_exit(self):
         probe = """
 import json, os, sys

@@ -55,10 +55,10 @@ exactly 6 GiB, an estimate of 90 seconds and a hard 300-second timeout.
 {"version":1,"cpu_min":2,"cpu_preferred":8,"cpu_max":16,"mode":"workers","memory_gib":6,"estimate_s":90,"timeout_s":300}
 ```
 
-The parser accepts this object. Until per-job grant enforcement is available,
-the supervisor rejects non-serial requests and execution timeouts other than
-600 seconds. The legacy serial path sets worker-library defaults and shares
-the pool CPU quota.
+This job can run with four workers when four CPUs remain in the slice.
+The scope enforces the actual grant and the worker libraries use that
+value as an upper bound. See [CPU and runtime limits](grants.md) for the
+serial, worker and numerical thread modes and cleanup deadlines.
 
 Invalid examples include `{"version":1,"memory_min_gib":4,"memory_gib":2}`,
 `{"version":1,"cpu_min":8,"cpu_max":2}` and `{"version":1,"timeout_s":0}`.
