@@ -214,6 +214,9 @@ def cpu_target(idle, psi, pool_psi=0):
     feedback = min(8 * scale, 0.8 * POLICY.host.allowed_cpus)
     if idle >= feedback and psi >= POLICY.cpu_psi[0] and pool_psi >= psi * 0.6:
         return high
+    # A dedicated host can budget all CPUs. Requiring 100% idle to enter
+    # its highest tier would keep the worker permanently throttled.
+    scale = min(scale, POLICY.host.allowed_cpus / 12)
     if idle < 2.5 * scale or psi >= POLICY.cpu_psi[1]:
         return low
     if idle < 6 * scale or psi >= POLICY.cpu_psi[0]:
@@ -258,7 +261,8 @@ def budget(available, reservations, request, floor):
     # includes reclaimable cache, so give credit only for anon + shmem.
     committed = sum(limit for limit, _ in reservations)
     growth = sum(max(0, limit - used) for limit, used in reservations)
-    size = min(POOL - committed, available - RESERVE - growth, request * GIB) // GIB
+    target = min(request, MAX_JOB_GIB) * GIB
+    size = min(POOL - committed, available - RESERVE - growth, target) // GIB
     return int(size) if size >= floor else 0
 
 
@@ -432,7 +436,7 @@ def capacity(cpu, psi, mem_psi):
         return tuple(max(1, n // 4) for n in POLICY.caps)
     if cpu < POLICY.cpu_percent or psi >= mild or mem_psi >= mem_mild:
         if POLICY.profile == "workstation":
-            return 3, 3, 4
+            return tuple(min(a, b) for a, b in zip((3, 3, 4), POLICY.caps))
         return tuple(max(1, n // 2) for n in POLICY.caps)
     return POLICY.caps
 
@@ -447,7 +451,7 @@ def memory_mode(cpu, psi, host, pool, io, usage, current):
     if host < POLICY.memory_psi[1]:
         return capacity(cpu, psi, host), "normal"
     # Correlated-stall exceptions are calibrated for the workstation only.
-    if POLICY.profile == "dedicated":
+    if POLICY.profile == "dedicated" or POLICY.cpu_percent < 600:
         return capacity(cpu, psi, host), "host"
     # High host PSI unrelated to this slice, concurrent IO stalls or little
     # physical slack: fall back to the regular pressure limits.
@@ -486,7 +490,7 @@ def elastic(caps, mode, cpu, psi, host, pool, io, usage, current, waiting):
     room = available - RESERVE - sum(max(0, limit - used) for limit, used in held)
     if (
         mode != "normal"
-        or POLICY.profile != "workstation"
+        or POLICY.profile != "workstation" or POLICY.cpu_percent < 600
         or caps != POLICY.caps
         or cpu != POLICY.cpu_percent
         or host >= 0.2

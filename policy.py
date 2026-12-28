@@ -185,7 +185,10 @@ def derive_policy(host, env):
     # One slot per whole logical CPU-time unit on dedicated nodes. A
     # separate light lane can coexist with one regular job on small hosts.
     slots = max(2, cpu // 100)
-    caps = (4, 6, 7) if desktop else (slots - 1, slots - 1, slots)
+    if desktop:
+        caps = (1, 2, 2) if cpu < 300 else (3, 3, 4) if cpu < 600 else (4, 6, 7)
+    else:
+        caps = (slots - 1, slots - 1, slots)
     tasks = cap("TASKS", {
         "ancestor_tasks": host.ancestor_tasks,
         "workstation_tasks" if desktop else "lane_tasks": 576 if desktop else slots * 160,
