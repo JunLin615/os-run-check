@@ -89,6 +89,8 @@ A healthy sample or an interval outside 1–5 seconds resets the timer. A stoppe
 
 `peaks.jsonl` is append-only. Each line is one event. Timestamps are UTC. Group by `scope` before counting jobs.
 
+See [wait attribution](timing.md) for the per-ticket decision snapshot, poll counts and the precision of the wait breakdown.
+
 | Event or field | Interpretation |
 | --- | --- |
 | `started` | Admission and launch. Pressure, queue size, limits and memory readings are sampled at admission. |
