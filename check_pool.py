@@ -895,7 +895,7 @@ def guard(unit, inode, owner, born, inner, inner_born):
             gone = True
         log(event="guard-result", removed=gone, stop_exit=rc, **data)
         if gone and birth(owner) != born:
-            for suffix in (".stats", ".trip"):
+            for suffix in (".stats", ".trip", ".permit"):
                 (ROOT / (unit + suffix)).unlink(missing_ok=True)
     except (FileNotFoundError, ProcessLookupError):
         return  # The foreground command and its last descendant have exited.

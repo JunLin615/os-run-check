@@ -57,7 +57,9 @@ def burst(n):
         root = Path(d)
         (root / "cpu.pressure").write_text("some avg10=0")
         with patch.multiple(
-            pool, ROOT=root, time=clock, locked=clock.lock, ticks=clock.ticks,
+            pool.time, monotonic=clock.monotonic, monotonic_ns=clock.monotonic_ns, sleep=clock.sleep
+        ), patch.multiple(
+            pool, ROOT=root, locked=clock.lock, ticks=clock.ticks,
             fcntl=SimpleNamespace(flock=clock.unlock, LOCK_UN=0),
             requests=waiting, configure=lambda: root, cpu_quota=lambda group: 600,
             pressure=lambda *a: 0, snapshot=lambda g: (0, 0, [], 64 * pool.GIB, 0),
@@ -77,7 +79,13 @@ class CpuSampling(unittest.TestCase):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.clock = Clock()
-        mock = patch.multiple(pool, ROOT=Path(folder.name), time=self.clock, ticks=self.clock.ticks)
+        times = patch.multiple(
+            pool.time, monotonic=self.clock.monotonic, monotonic_ns=self.clock.monotonic_ns,
+            sleep=self.clock.sleep
+        )
+        times.start()
+        self.addCleanup(times.stop)
+        mock = patch.multiple(pool, ROOT=Path(folder.name), ticks=self.clock.ticks)
         mock.start()
         self.addCleanup(mock.stop)
 
