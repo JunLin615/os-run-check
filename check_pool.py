@@ -596,6 +596,10 @@ def select(
         decision.update(wait_trace.snapshot(
             request, caps, reservations, free, RESERVE, POOL, protection, tasks, POLICY.tasks
         ))
+        if request:
+            decision.update(reservation_gib=0, ceiling_gib=0)
+            if request.spec and request.spec.expected_gib is not None:
+                decision["expected_gib"] = request.spec.expected_gib
         if request and not total:
             low = mode == "guard" and decision["host_room_bytes"] < 2 * GIB
             decision["blocker"] = "host_headroom" if low else "pressure"
@@ -665,16 +669,23 @@ def select(
                     desired = 4
             if w.wanted == 20 and w.floor == 4 and len(waiting) > 1:
                 desired = 10
-        if mode == "backfill":
-            desired = min(desired, 5)
-        if mode == "limited":
-            desired = min(desired, 4)
+        memory_reason = "exact" if w.wanted == w.floor else "full"
+        if desired < w.wanted:
+            memory_reason = "contention"
+        if w.spec and w.spec.known_small and w.floor <= 2 < desired:
+            desired, memory_reason = 2, "small_job"
+        pressure_cap = {"backfill": 5, "limited": 4}.get(mode)
+        if pressure_cap is not None and pressure_cap < desired:
+            desired, memory_reason = pressure_cap, "pressure"
         size = budget(free, held, desired, w.floor)
         if size:
             if request is not None:
                 decision["other_winner"] = w is not request
                 if w is request:
-                    decision.update(blocker="ready", grant_gib=size)
+                    if size < desired:
+                        memory_reason = wait_trace.memory_blocker(decision, desired * GIB)
+                    decision.update(blocker="ready", grant_gib=size, reservation_gib=size,
+                                    ceiling_gib=size, memory_reason=memory_reason)
             return w, size, "ready"
         if w is request:
             observe(w, wait_trace.memory_blocker(decision, w.floor * GIB))
