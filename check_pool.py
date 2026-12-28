@@ -171,6 +171,67 @@ def ticks():
     return sum(cpu), cpu[3]
 
 
+class CpuSample(NamedTuple):
+    start_ns: int
+    end_ns: int
+    total: int
+    idle: int
+    delta_total: int
+    delta_idle: int
+
+    def fresh(self):
+        return (
+            180_000_000 <= self.end_ns - self.start_ns <= 1_000_000_000
+            and 0 <= time.monotonic_ns() - self.end_ns <= 1_000_000_000
+            and 0 < self.delta_total <= self.total
+            and 0 <= self.delta_idle <= min(self.idle, self.delta_total)
+            and self.idle <= self.total
+        )
+
+
+def cached_cpu_sample():
+    try:
+        data = (ROOT / "cpu-sample").read_text(encoding="ascii")
+        sample = CpuSample(*map(int, data.split()))
+        return sample if sample.fresh() else None
+    except (FileNotFoundError, ValueError, TypeError):
+        return None
+
+
+def prepare_cpu_sample(deadline=None):
+    """Cold callers can measure concurrently, always outside admit.lock."""
+    if cached_cpu_sample() or (deadline is not None and time.monotonic() + 0.22 >= deadline):
+        return None
+    start = time.monotonic_ns()
+    total, idle = ticks()
+    time.sleep(0.22)
+    end_total, end_idle = ticks()
+    return CpuSample(
+        start, time.monotonic_ns(), end_total, end_idle, end_total - total, end_idle - idle
+    )
+
+
+def publish_cpu_sample(sample):
+    """Serialize writers under admit.lock. Never replace a newer measurement."""
+    if sample is None or not sample.fresh():
+        return
+    latest = cached_cpu_sample()
+    if latest is None or latest.end_ns < sample.end_ns:
+        temp = ROOT / "cpu-sample.next"
+        temp.write_text(" ".join(map(str, sample)), encoding="ascii")
+        temp.replace(ROOT / "cpu-sample")
+
+
+def idle_cpus():
+    sample = cached_cpu_sample()
+    if sample is None:
+        return 0
+    total, idle = ticks()
+    if total < sample.total or idle < sample.idle:
+        return 0
+    return (os.cpu_count() or 1) * sample.delta_idle / sample.delta_total
+
+
 def cpu_target(idle, psi, pool_psi=0):
     # Throttled runnable workers also count toward system CPU pressure.
     # Do not ratchet the quota down when most cores are demonstrably idle
@@ -185,10 +246,7 @@ def cpu_target(idle, psi, pool_psi=0):
 
 
 def tune(group):
-    a, b = ticks()
-    time.sleep(0.22)
-    c, d = ticks()
-    idle = (d - b) * (os.cpu_count() or 1) / max(c - a, 1)
+    idle = idle_cpus()
     psi = pressure("cpu", "some")
     pool_psi = float((group / "cpu.pressure").read_text().splitlines()[0].split()[1].split("=")[1])
     target = cpu_target(idle, psi, pool_psi)
@@ -626,8 +684,7 @@ def admission(group, path, row):
             return 0, cpu, "queue"
         if attempt:
             return size, cpu, reason
-        # Pay for an idle sample only on the winning caller. Recheck after
-        # tuning because limits, live scopes and the queue can change.
+        # Read fresh PSI and recheck limits, live scopes and the original tickets.
         cpu, psi = tune(group)
         waiting = requests(path)
 
@@ -793,6 +850,33 @@ def guard(unit, inode, owner, born, inner, inner_born):
         return  # The foreground command and its last descendant have exited.
 
 
+def await_permit(unit, owner, born):
+    """A dead submitter cannot leave an unaccounted launch behind."""
+    permit = ROOT / (unit + ".permit")
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and birth(owner) == born:
+        try:
+            permit.unlink()
+            return
+        except FileNotFoundError:
+            time.sleep(0.02)
+    raise RuntimeError("launch cancelled before scope confirmation")
+
+
+def confirm_scope(proc, group, unit, size, row):
+    # Hold admit.lock until the limit is visible or the launcher exits.
+    # The child cannot execute a payload if the caller dies in this interval.
+    while proc.poll() is None:
+        try:
+            if readnum(group / unit / "memory.max") == size * GIB:
+                (ROOT / (unit + ".permit")).touch(exist_ok=False)
+                return
+        except (FileNotFoundError, ValueError, ProcessLookupError):
+            pass
+        time.sleep(0.02)
+    row.update(child_started=False, reason="launch-failed")
+
+
 def in_scope(unit, size, cmd, owner, born):
     # Read kernel high-water marks before the last process leaves the scope.
     g = Path("/sys/fs/cgroup" + Path("/proc/self/cgroup").read_text().strip().split("::", 1)[1])
@@ -806,6 +890,7 @@ def in_scope(unit, size, cmd, owner, born):
     ):
         raise RuntimeError("invalid test scope")
     arm_guard(g, owner, born)
+    await_permit(unit, owner, born)
     try:
         rc = sp.call(["/usr/bin/timeout", "--kill-after=10s", "--", "600s", *cmd])
     finally:
@@ -882,15 +967,21 @@ def watch(proc, group, unit, row, start):
         except (OSError, ValueError, KeyError):
             pass
         if time.monotonic() >= next_tune and proc.poll() is None:
+            sample = prepare_cpu_sample()
             with (ROOT / "admit.lock").open("a") as mutex:
-                if locked(mutex):
+                if proc.poll() is None and locked(mutex):
                     try:
+                        publish_cpu_sample(sample)
                         limits.add(tune(group)[0])
                     except (OSError, RuntimeError, sp.SubprocessError, ValueError):
                         row["tuning_error"] = True
             next_tune = time.monotonic() + 10
     rc = proc.returncode
     rc = rc if rc >= 0 else 128 - rc
+    permit = ROOT / (unit + ".permit")
+    if permit.exists():
+        permit.unlink(missing_ok=True)
+        row.update(child_started=False, reason="launch-failed")
     complete = False
     if stats.exists():
         try:
@@ -983,8 +1074,10 @@ def launch(path, unit, begin, row, light, cmd):
         group = None
         limit = LIGHT_WAIT if light else WAIT
         while time.monotonic() - begin < limit:
+            sample = prepare_cpu_sample(begin + limit)
             if locked(gate):
                 try:
+                    publish_cpu_sample(sample)
                     if group is None or not group.is_dir():
                         group = configure()
                     size, cpu, reason = admission(group, path, row)
@@ -994,15 +1087,7 @@ def launch(path, unit, begin, row, light, cmd):
                             initial_cpu_percent=cpu, limit_gib=size, wait_s=round(start - begin, 3)
                         )
                         proc = spawn(cmd, unit, size)
-                        # Keep the admission lock until the kernel has a visible
-                        # reservation, even with several simultaneous callers.
-                        while proc.poll() is None:
-                            try:
-                                if readnum(group / unit / "memory.max") == size * GIB:
-                                    break
-                            except (FileNotFoundError, ValueError, ProcessLookupError):
-                                pass
-                            time.sleep(0.02)
+                        confirm_scope(proc, group, unit, size, row)
                         try:
                             note_turn(unit_team(unit))
                         except OSError:
