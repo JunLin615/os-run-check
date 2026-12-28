@@ -138,6 +138,15 @@ class EventChecks(unittest.TestCase):
         self.assertEqual(row["exit"], code)
         return events.project(log.call_args.kwargs)
 
+    def test_unconsumed_permit_proves_launch_failure(self):
+        permit = self.root / (self.unit + ".permit")
+        permit.touch()
+        row = self.finish(70)
+        self.assertFalse(permit.exists())
+        self.assertFalse(row["child_started"])
+        self.assertEqual(row["reason"], "launch-failed")
+        self.assertEqual(row["termination"], "infrastructure")
+
     def test_surviving_counters_and_uncertain_termination(self):
         (self.root / "cpu.stat").write_text(
             "usage_usec 820\nuser_usec 510\nsystem_usec 310\nnr_throttled 2\nthrottled_usec 51\n"
