@@ -7,4 +7,5 @@ __pycache__/
 peaks.jsonl
 *.scope.stats
 *.scope.trip
+*.scope.permit
 *.log

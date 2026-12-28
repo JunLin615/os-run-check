@@ -974,14 +974,14 @@ def watch(proc, group, unit, row, start):
         except (OSError, ValueError, KeyError):
             pass
         if time.monotonic() >= next_tune and proc.poll() is None:
-            sample = prepare_cpu_sample()
-            with (ROOT / "admit.lock").open("a") as mutex:
-                if proc.poll() is None and locked(mutex):
-                    try:
+            try:
+                sample = prepare_cpu_sample()
+                with (ROOT / "admit.lock").open("a") as mutex:
+                    if proc.poll() is None and locked(mutex):
                         publish_cpu_sample(sample)
                         limits.add(tune(group)[0])
-                    except (OSError, RuntimeError, sp.SubprocessError, ValueError):
-                        row["tuning_error"] = True
+            except (OSError, RuntimeError, sp.SubprocessError, ValueError):
+                row["tuning_error"] = True
             next_tune = time.monotonic() + 10
     rc = proc.returncode
     rc = rc if rc >= 0 else 128 - rc
