@@ -40,9 +40,10 @@ class Node:
     cpu_psi: float = 0
     memory_psi: float = 0
     pressure_s: float = 0         # Duration from t=0, then both PSIs are zero.
+    max_job_gib: int = 20
 
     def __post_init__(self):
-        _counts(self.cpu, self.pool_gib, self.slots, self.tasks)
+        _counts(self.cpu, self.pool_gib, self.slots, self.tasks, self.max_job_gib)
         _positive(self.speed, self.free_gib)
         _positive(self.reserve_gib, self.cpu_psi, self.memory_psi, self.pressure_s, zero=True)
         if max(self.cpu_psi, self.memory_psi) > 100:
@@ -65,6 +66,8 @@ class Job:
     timeout_s: float | None = None
     estimate_s: float | None = None
     cleanup_s: float = 0
+    observed_wait_s: float | None = None
+    cpu_us: int | None = None
 
     def __post_init__(self):
         _positive(self.arrival_s, self.counted_gib, self.cleanup_s, zero=True)
@@ -137,6 +140,7 @@ def from_history(lines):
                 row["started_s"] - row["wait_s"], row["wall_s"], row.get("team", "default"),
                 row.get("workload", "normal"), row.get("granted_cpus", 1),
                 row.get("floor_gib", target), target,
+                observed_wait_s=row["wait_s"], cpu_us=row.get("cpu_us"),
             )
         except ValueError:
             exclusions["invalid_request"] += 1
@@ -178,6 +182,9 @@ def _pick(jobs, node, policy, now, waiting, running, turns, backfill):
     pool_room = node.pool_gib - committed
     psi, mem = (node.cpu_psi, node.memory_psi) if now < round(node.pressure_s * NS) else (0, 0)
     caps = pool.capacity(600, psi, mem)
+    if node.slots > 7 and caps == (4, 6, 7):
+        # Explicit large-node counterfactual. Leave a slot for the other lane.
+        caps = (node.slots - 1, node.slots - 1, node.slots)
     if caps[2] == 0:
         return None, 0, "pressure"
     if len(live) >= min(caps[2], node.slots):
@@ -220,7 +227,9 @@ def _pick(jobs, node, policy, now, waiting, running, turns, backfill):
             if len(tickets) > 1 and (desired, w.floor) == (20, 4):
                 desired = 10
         lane_cap = reg_cap if job.kind == "normal" else caps[0]
-        if fast >= caps[1] if w.light else regular >= lane_cap:
+        if w.floor > node.max_job_gib:
+            reason = "per_job_ceiling"
+        elif (fast >= caps[1] if w.light else regular >= lane_cap):
             reason = "slots"
         elif tasks + (96 if w.light else 160) > node.tasks:
             reason = "tasks"
@@ -233,7 +242,7 @@ def _pick(jobs, node, policy, now, waiting, running, turns, backfill):
         elif w.floor + keep > min(room, pool_room):
             reason = "light_reserve"
         else:
-            return i, int(min(desired, room - keep, pool_room - keep)), None
+            return i, int(min(desired, node.max_job_gib, room - keep, pool_room - keep)), None
         blocker = blocker or reason
         if aged and drain is None:
             drain = job
