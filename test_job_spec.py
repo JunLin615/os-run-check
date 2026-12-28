@@ -125,11 +125,12 @@ class JobTests(unittest.TestCase):
             pool, "configure"
         ), patch.object(pool, "admission") as admission, patch.object(
             pool, "spawn"
-        ) as spawn:
+        ) as spawn, patch.object(pool, "prepare_cpu_sample", return_value=None) as prepare:
             args = (Path("ticket"), "unit", 10, {}, False, ["cmd"])
             self.assertIsNone(pool.launch(*args, parse_job('{"version":1,"queue_s":0}')))
             acquire.assert_called_once()
             sleep.assert_not_called()
+            prepare.assert_not_called()
             acquire.return_value = True
             with patch.object(pool.time, "monotonic", return_value=10) as clock:
                 def slow_decision(*args):
