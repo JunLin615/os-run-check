@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass
 import os
 from pathlib import Path
 
+from team_shares import parse_weights
+
 
 GIB = 1 << 30
 CGROUP = Path("/sys/fs/cgroup")
@@ -118,6 +120,7 @@ class Policy:
     constraints: tuple[str, ...]
     cpu_psi: tuple[int, int, int] = (10, 25, 55)
     memory_psi: tuple[float, int, int] = (0.4, 1, 2)
+    team_weights: tuple[tuple[str, int], ...] = ()
 
     @property
     def cpu_percent(self):
@@ -134,6 +137,8 @@ class Policy:
         # Availability and topology are observations, not tunable controls.
         data = self.describe()
         del data["host"], data["constraints"]
+        if not self.team_weights:
+            del data["team_weights"]  # Preserve the identity of unweighted pools.
         return data
 
 
@@ -194,4 +199,5 @@ def derive_policy(host, env):
         "workstation_tasks" if desktop else "lane_tasks": 576 if desktop else slots * 160,
     }, 16)
     return Policy(host, profile, tiers, pool_gib * GIB, reserve, headroom, maximum,
-                  tasks, min(160, tasks // 2), min(96, tasks // 3), caps, tuple(constraints))
+                  tasks, min(160, tasks // 2), min(96, tasks // 3), caps, tuple(constraints),
+                  team_weights=parse_weights(env))
