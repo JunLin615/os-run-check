@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Run one foreground validation command in the current worktree. The check inherits stdin, stdout and stderr.
+set -euo pipefail
+umask 077
+root=$(dirname -- "$(readlink -f -- "$0")")
+if [ -n "${OS_RUN_CHECK_ACTIVE:-}${OS_W2_CHECK:-}" ]; then
+    echo "run-check: nested invocation refused" >&2
+    exit 64
+fi
+export OS_RUN_CHECK_ACTIVE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export BLIS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 UV_CONCURRENT_BUILDS=1
+export CMAKE_BUILD_PARALLEL_LEVEL=1 MAKEFLAGS=-j1 PYTEST_XDIST_AUTO_NUM_WORKERS=1
+exec /usr/bin/python3 -I "$root/check_pool.py" --command "$@"
