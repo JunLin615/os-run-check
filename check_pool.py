@@ -15,13 +15,14 @@ import sys
 import time
 import uuid
 from typing import NamedTuple
-from datetime import datetime, timezone
 
 if __name__ == "__main__" and sys.flags.isolated:
     # -I excludes the script's directory. Only load helpers from this checkout.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import job_events
 import wait_trace
+from job_events import scope_stats
 from job_spec import MAX_BYTES, JobSpec, parse_job
 from policy import GIB, Host, available_room, derive_policy, discover_host, memory_profile
 
@@ -87,37 +88,16 @@ def tool_label(cmd):
     name = Path(cmd[0]).name
     if name.startswith("python"):
         name = "python"
-    if name not in {
-        "python",
-        "npm",
-        "node",
-        "uv",
-        "pytest",
-        "mypy",
-        "ruff",
-        "tsc",
-        "git",
-        "tar",
-        "cp",
-        "bash",
-        "sh",
-        "cargo",
-        "npx",
-        "sleep",
-        "true",
-        "false",
-    }:
+    if name not in job_events.TOOLS:
         name = "other"
     return name
 
 
 def log(**row):
     # Never persist argv, env, prompt text, user paths or command output.
-    row["utc"] = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-    with (ROOT / "peaks.jsonl").open("a", encoding="utf-8") as out:
+    with (ROOT / "peaks.jsonl").open("a+b") as out:
         fcntl.flock(out, fcntl.LOCK_EX)
-        out.write(json.dumps(row, separators=(",", ":")) + "\n")
-        out.flush()
+        job_events.append_locked(out, row)
 
 
 def locked(file):
@@ -849,20 +829,6 @@ def admission(group, path, row):
         waiting = requests(path)
 
 
-def scope_stats(scope):
-    stats = dict(row.split() for row in (scope / "cpu.stat").read_text().splitlines())
-    events = dict(row.split() for row in (scope / "memory.events").read_text().splitlines())
-    return dict(
-        peak_bytes=readnum(scope / "memory.peak"),
-        cpu_us=int(stats["usage_usec"]),
-        peak_tasks=readnum(scope / "pids.peak") if (scope / "pids.peak").exists() else None,
-        user_us=int(stats["user_usec"]),
-        system_us=int(stats["system_usec"]),
-        high_events=int(events["high"]),
-        oom_kills=int(events["oom_kill"]),
-    )
-
-
 def birth(pid):
     # Match start ticks as well as PID. A zombie cannot supervise a command.
     try:
@@ -986,6 +952,8 @@ def guard(unit, inode, owner, born, inner, inner_born):
             release="5.1",
             team=unit_team(unit),
             reason=reason,
+            termination=reason,
+            final_counters=False,
             stalled_s=round(seconds, 1),
             **scope_stats(g),
         )
@@ -1051,10 +1019,18 @@ def in_scope(unit, size, cmd, owner, born):
         raise RuntimeError("invalid test scope")
     arm_guard(g, owner, born)
     await_permit(unit, owner, born)
+    started = None
     try:
         rc = sp.call(["/usr/bin/timeout", "--kill-after=10s", "--", "600s", *cmd])
+        # GNU timeout can return its own failure codes before executing the child.
+        if rc >= 0 and rc not in (125, 126, 127):
+            started = True
+    except OSError:
+        started = False
+        raise
     finally:
-        (ROOT / (unit + ".stats")).write_text(json.dumps(scope_stats(g)), encoding="ascii")
+        data = dict(child_started=started, **scope_stats(g))
+        (ROOT / (unit + ".stats")).write_text(json.dumps(data), encoding="ascii")
     return rc if rc >= 0 else 128 - rc
 
 
@@ -1118,7 +1094,7 @@ def watch(proc, group, unit, row, start):
         except sp.TimeoutExpired:
             pass
         try:
-            current = scope_stats(g)
+            current.update(scope_stats(g))
             now = time.monotonic()
             if now - last >= 0.2:
                 rate = (current["cpu_us"] - last_cpu) / 1e6 / (now - last)
@@ -1145,8 +1121,13 @@ def watch(proc, group, unit, row, start):
     complete = False
     if stats.exists():
         try:
-            current = json.loads(stats.read_text(encoding="ascii"))
-            complete = True
+            saved = json.loads(stats.read_text(encoding="ascii"))
+            if isinstance(saved, dict):
+                final = job_events.numeric(saved, job_events.COUNTERS)
+                current.update({k: v for k, v in final.items() if type(v) is int and v >= 0})
+                complete = all(type(final.get(k)) is int and final[k] >= 0 for k in job_events.REQUIRED)
+                if isinstance(saved.get("child_started"), bool):
+                    row.setdefault("child_started", saved["child_started"])
         except (OSError, ValueError):
             pass
         stats.unlink(missing_ok=True)
@@ -1159,16 +1140,17 @@ def watch(proc, group, unit, row, start):
             "run-check: sustained memory stalls, check stopped. Split the workload or request more memory.",
             file=sys.stderr,
         )
-    log(
-        **row,
+    row.setdefault("child_started", None)
+    row.update(
         **current,
-        event="finished",
         final_counters=complete,
         exit=rc,
         wall_s=round(time.monotonic() - start, 3),
         sampled_peak_cores=peak_cores,
         cpu_limits_percent=sorted(limits),
     )
+    row["termination"] = job_events.termination(row, rc)
+    log(**row, event="finished")
     return rc
 
 
@@ -1233,12 +1215,30 @@ def main(cmd):
         team=team,
         priority=priority,
     )
-    with ticket(light, unit, priority == "joint", request, floor, spec) as path:
-        result = launch(path, unit, begin, row, light, cmd, spec)
-    if result is None:
-        return 75
-    proc, group, start = result
-    return watch(proc, group, unit, row, start)
+    row.update(job_events.request_fields(
+        unit, request, floor, LIGHT_WAIT if light else WAIT, POLICY.profile, spec
+    ))
+    start = None
+    try:
+        with ticket(light, unit, priority == "joint", request, floor, spec) as path:
+            result = launch(path, unit, begin, row, light, cmd, spec)
+        if result is None:
+            return 75
+        proc, group, start = result
+        return watch(proc, group, unit, row, start)
+    except (KeyboardInterrupt, OSError, RuntimeError, KeyError, StopIteration, sp.SubprocessError) as exc:
+        cancelled = isinstance(exc, KeyboardInterrupt)
+        now = time.monotonic()
+        row.setdefault("wait_s", round((start if start is not None else now) - begin, 3))
+        row.setdefault("child_started", None if start is not None or "limit_gib" in row else False)
+        if start is not None:
+            row["wall_s"] = round(now - start, 3)
+        row.update(termination="cancelled" if cancelled else "infrastructure", final_counters=False)
+        try:
+            log(**row, event="cancelled" if cancelled else "failed")
+        except OSError:
+            pass  # Preserve the original error, even on a full filesystem.
+        raise
 
 
 def launch(path, unit, begin, row, light, cmd, spec=None):
